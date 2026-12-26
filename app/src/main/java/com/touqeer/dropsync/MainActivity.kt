@@ -1,13 +1,20 @@
 package com.touqeer.dropsync
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
+import android.view.Gravity
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -17,82 +24,237 @@ import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private lateinit var status: TextView
+    private lateinit var progress: TextView
+    private lateinit var receiverButton: Button
     private var deviceIp: String? = null
-    private val discoverPort = 45454
-    private val transferPort = 45455
+    private var pendingShare: Uri? = null
+    @Volatile private var busy = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val root = LinearLayout(this).apply {
+        buildScreen()
+        handleShareIntent(intent)
+        requestNotificationPermission()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    private fun buildScreen() {
+        val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(32, 48, 32, 32)
+            setPadding(28, 34, 28, 28)
+            setBackgroundColor(0xFFF5F6FA.toInt())
         }
-        status = TextView(this).apply { textSize = 17f; text = "DropSync\n\nConnect both devices to the same Wi-Fi." }
-        val start = Button(this).apply { text = "Start receiving on this device" }
-        val find = Button(this).apply { text = "Find nearby device" }
-        val choose = Button(this).apply { text = "Choose file and send" }
-        root.addView(status); root.addView(start); root.addView(find); root.addView(choose)
-        setContentView(root)
-        start.setOnClickListener {
-            startForegroundService(Intent(this, ReceiverService::class.java))
-            status.text = "Receiver started. Keep DropSync running on this device."
+        val title = TextView(this).apply {
+            text = "DropSync"
+            textSize = 30f
+            setTextColor(0xFF172033.toInt())
+            gravity = Gravity.CENTER_VERTICAL
         }
-        find.setOnClickListener { discover() }
-        choose.setOnClickListener {
-            if (deviceIp == null) Toast.makeText(this, "First find the receiving device", Toast.LENGTH_SHORT).show()
-            else startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                type = "*/*"; addCategory(Intent.CATEGORY_OPENABLE)
+        val subtitle = TextView(this).apply {
+            text = "Fast, direct file sharing over your Wi-Fi"
+            textSize = 14f
+            setTextColor(0xFF64748B.toInt())
+            setPadding(0, 4, 0, 22)
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(20, 20, 20, 20)
+            setBackgroundColor(0xFFFFFFFF.toInt())
+        }
+        status = TextView(this).apply {
+            text = "Ready. Connect both devices to the same Wi-Fi network."
+            textSize = 16f
+            setTextColor(0xFF172033.toInt())
+        }
+        progress = TextView(this).apply {
+            text = "No transfer in progress"
+            textSize = 13f
+            setTextColor(0xFF64748B.toInt())
+            setPadding(0, 10, 0, 8)
+        }
+        receiverButton = Button(this).apply {
+            text = "Start receiving on this device"
+            setOnClickListener { startReceiver() }
+        }
+        val find = Button(this).apply {
+            text = "Find receiving device"
+            setOnClickListener { discover() }
+        }
+        val choose = Button(this).apply {
+            text = "Choose file and send"
+            setOnClickListener {
+                if (deviceIp == null) {
+                    toast("Find the receiving device first")
+                } else {
+                    openFilePicker()
+                }
+            }
+        }
+        panel.addView(status)
+        panel.addView(progress)
+        panel.addView(receiverButton)
+        panel.addView(find)
+        panel.addView(choose)
+        page.addView(title)
+        page.addView(subtitle)
+        page.addView(panel)
+        val scroll = ScrollView(this)
+        scroll.addView(page)
+        setContentView(scroll)
+    }
+
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 300)
+        }
+    }
+
+    private fun startReceiver() {
+        try {
+            val serviceIntent = Intent(this, ReceiverService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(serviceIntent) else startService(serviceIntent)
+            receiverButton.text = "Receiving is ON"
+            status.text = "This device is ready to receive. Keep Wi-Fi on."
+        } catch (e: Exception) {
+            status.text = "Could not start receiver: ${e.message}"
+        }
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND) {
+            val uri = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                      else @Suppress("DEPRECATION") (intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri)
+            if (uri != null) {
+                pendingShare = uri
+                status.text = "File received from Share menu. Find the receiving device to send it."
+            }
+        }
+    }
+
+    private fun openFilePicker() {
+        val shared = pendingShare
+        if (shared != null) {
+            pendingShare = null
+            sendFile(shared)
+        } else {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                type = "*/*"
+                addCategory(Intent.CATEGORY_OPENABLE)
             }, 100)
         }
     }
 
     private fun discover() {
-        status.text = "Searching for DropSync devices..."
+        if (busy) return
+        status.text = "Searching for a DropSync receiver..."
         thread {
+            var found: String? = null
             try {
                 DatagramSocket().use { socket ->
                     socket.broadcast = true
-                    val msg = "DROPSYNC_DISCOVER".toByteArray()
-                    socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName("255.255.255.255"), discoverPort))
-                    socket.soTimeout = 4000
-                    val buf = ByteArray(256)
-                    val packet = DatagramPacket(buf, buf.size)
-                    socket.receive(packet)
-                    deviceIp = packet.address.hostAddress
-                    runOnUiThread { status.text = "Device found: $deviceIp\nNow choose a file to send." }
+                    socket.soTimeout = 1200
+                    val message = "DROPSYNC_DISCOVER".toByteArray()
+                    val targets = listOf("255.255.255.255")
+                    repeat(3) {
+                        for (target in targets) {
+                            try {
+                                socket.send(DatagramPacket(message, message.size, InetAddress.getByName(target), 45454))
+                                val buffer = ByteArray(256)
+                                val packet = DatagramPacket(buffer, buffer.size)
+                                socket.receive(packet)
+                                if (String(packet.data, 0, packet.length) == "DROPSYNC_HERE") {
+                                    found = packet.address.hostAddress
+                                    return@repeat
+                                }
+                            } catch (_: Exception) { }
+                        }
+                    }
                 }
-            } catch (_: Exception) {
-                runOnUiThread { status.text = "No device found. Check same Wi-Fi and start receiver on the other device." }
+            } catch (_: Exception) { }
+            deviceIp = found
+            runOnUiThread {
+                if (found != null) {
+                    status.text = "Receiver found: $found"
+                    if (pendingShare != null) openFilePicker()
+                } else {
+                    status.text = "No receiver found. On the other device, tap Start receiving. Check same Wi-Fi."
+                }
             }
         }
     }
 
-    @Deprecated("Deprecated in Android")
+    @Deprecated("Deprecated by Android")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 100 && resultCode == RESULT_OK) data?.data?.let { sendFile(it) }
     }
 
+    private fun displayName(uri: Uri): String {
+        return contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (cursor.moveToFirst() && column >= 0) cursor.getString(column) else null
+        } ?: "shared_file"
+    }
+
     private fun sendFile(uri: Uri) {
+        val ip = deviceIp ?: run { toast("Find a receiver first"); return }
+        if (busy) return
+        busy = true
+        val name = displayName(uri).take(240)
+        status.text = "Sending: $name"
+        progress.text = "Connecting..."
         thread {
             try {
-                val name = (contentResolver.query(uri, null, null, null, null)?.use { c ->
-                    val ix = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                    if (c.moveToFirst() && ix >= 0) c.getString(ix) else null
-                } ?: "received_file").take(180)
                 val size = contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
-                val ip = deviceIp ?: return@thread
-                Socket(ip, transferPort).use { socket ->
-                    val out = DataOutputStream(socket.getOutputStream())
-                    out.writeUTF(name)
-                    out.writeLong(size)
-                    contentResolver.openInputStream(uri)!!.use { input -> input.copyTo(out, 1024 * 1024) }
-                    out.flush()
+                Socket().use { socket ->
+                    socket.connect(java.net.InetSocketAddress(ip, 45455), 10000)
+                    socket.soTimeout = 30000
+                    val output = DataOutputStream(socket.getOutputStream())
+                    output.writeUTF("DROPSYNC1")
+                    output.writeUTF(name)
+                    output.writeLong(size)
+                    var sent = 0L
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        val buffer = ByteArray(256 * 1024)
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            output.write(buffer, 0, count)
+                            sent += count
+                            val current = sent
+                            runOnUiThread {
+                                progress.text = if (size > 0) "Sent ${current / 1048576} MB of ${size / 1048576} MB"
+                                                else "Sent ${current / 1048576} MB"
+                            }
+                        }
+                    } ?: throw IllegalStateException("Cannot open selected file")
+                    output.flush()
+                    socket.shutdownOutput()
+                    val input = DataInputStream(socket.getInputStream())
+                    val ok = input.readBoolean()
+                    val message = input.readUTF()
+                    if (!ok) throw IllegalStateException(message)
                 }
-                runOnUiThread { status.text = "File sent: $name" }
+                runOnUiThread {
+                    status.text = "Transfer complete: $name"
+                    progress.text = "File sent successfully"
+                }
             } catch (e: Exception) {
-                runOnUiThread { status.text = "Send failed: ${e.message}" }
+                runOnUiThread {
+                    status.text = "Transfer failed: ${e.message ?: "Unknown error"}"
+                    progress.text = "Please keep both devices on the same Wi-Fi"
+                }
+            } finally {
+                busy = false
             }
         }
     }
+
+    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
 }
