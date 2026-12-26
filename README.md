@@ -7,7 +7,7 @@ DropSync is a beta Android app for direct file transfer between devices on a loc
 - Application ID: `com.touqeer.dropsync`
 - Minimum Android: 8.0 (API 26)
 - Target Android: 14 (API 34)
-- Version: 1.5 (`versionCode` 6)
+- Version: 1.6 (`versionCode` 7)
 - Received files: `Downloads/DropSync`
 - Files are streamed with a bounded 256 KiB buffer and checked with SHA-256 before the receiver publishes them.
 
@@ -19,34 +19,34 @@ DropSync is a beta Android app for direct file transfer between devices on a loc
 
 ## Transfer files
 
-1. Connect both devices to the same trusted Wi-Fi network.
+1. Connect both devices to the same trusted Wi-Fi network, or start the local-only hotspot in **Control Center** and join it from the other device.
 2. On the receiving device, open DropSync and turn **Receiving ON**.
-3. On both devices, set the same 6–12 digit PIN in **Control Center → Set / Change Pairing PIN**.
+3. Pair by scanning a QR code in **Control Center → Pairing & Trusted Devices**, or set the same 6–12 digit PIN on both devices.
 4. On the sending device, open **Send**, choose a file category, and select one or more files.
-5. Use **Find Nearby Device** on Home, select the receiver, then tap **Beam Queue**.
-6. The receiver stores verified files in `Downloads/DropSync`.
+5. Use **Find Nearby Device** on Home, select the receiver by name/model, then tap **Beam Queue**. The receiver asks for approval by default.
+6. Verified files are saved to `Downloads/DropSync` unless a custom folder is selected in Control Center.
 
-The queue and transfer log are kept locally on the device. Failed files remain in the queue; successful items are removed. The file picker must grant persistent access for queued items to remain readable after an app restart.
+The sender queue and combined sent/received history are kept locally on the device. Failed outgoing files remain queued and can be retried; successful items are removed. Queue order can be changed before sending, and an active file can be paused or cancelled.
 
 ## Security and implemented features
 
-The current `DROPSYNC3` transfer protocol performs an ephemeral ECDH key exchange authenticated with the shared PIN, derives per-session keys, and protects each frame with AES-GCM. Pairing PINs are stored encrypted using Android Keystore; repeated failed PIN attempts are rate-limited. SHA-256 verifies the complete file before publication. This beta has not had an independent security audit, so keep both devices on a trusted local network.
+The current `DROPSYNC3` transfer protocol performs an ephemeral ECDH key exchange authenticated with the shared PIN, derives per-session keys, and protects each frame with AES-GCM. Pairing PINs are stored encrypted using Android Keystore; repeated failed PIN attempts are rate-limited. QR codes contain the local address and shared PIN; treat them as credentials and show them only to the intended device. Saved trusted devices still authenticate using the secure PIN protocol. SHA-256 verifies the complete file before publication. This beta has not had an independent security audit.
 
 The sender queue supports pause and resume: acknowledged chunks are retained in app-private receiver storage and matched to the source by SHA-256. Received clipboard text requires sender preview and receiver approval before it is copied. Installed apps can be exported as ZIP bundles containing the base APK and split APKs. Home periodically scans for actual UDP discovery replies; Wi-Fi Direct discovery/connection is available in Control Center. Thermal status uses Android's thermal API and throttles transfers under elevated thermal load.
 
 ## Current limitations
 
-- QR pairing, hotspot fallback, and NFC are not implemented. PIN pairing requires manually entering the same PIN on both devices.
+- NFC pairing is not implemented. QR pairing requires both devices to be on the same local network; the hotspot fallback can provide that network.
 - Wi-Fi Direct availability, permissions, peer visibility, and negotiated network addresses vary by Android device; verify on the target devices.
 - Resuming requires the sender to retain access to the same source file. Temporary, non-persistable file-provider URIs may not survive process death.
 - Installed app exports are ZIP files; Android does not silently install received APKs. Users must extract and install them through Android's normal confirmation flow.
 - Clipboard transfer requires both apps to be open/available for approval and does not change the receiver clipboard automatically.
-- The receiver handles one transfer at a time. Screen-off behavior and thermal throttling depend on Android and device manufacturer policies.
+- The receiver handles one transfer at a time. Screen-off behavior, hotspot availability, and thermal status depend on Android and device manufacturer policies.
 - No signed release build or real-device verification is provided.
 
 ## Build
 
-The project uses Android Gradle Plugin 8.7.3, Kotlin 2.0.21, Java 17, and compile SDK 35. With Android SDK 35 and Gradle 8.9 installed:
+The project uses Android Gradle Plugin 8.7.3, Kotlin 2.0.21, Java 17, compile SDK 35, and ZXing Android Embedded 4.3.0. With Android SDK 35 and Gradle 8.9 installed:
 
 ```sh
 gradle assembleDebug

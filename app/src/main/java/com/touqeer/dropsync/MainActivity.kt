@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Canvas
+import android.graphics.Bitmap
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.net.Uri
@@ -22,6 +23,7 @@ import android.provider.OpenableColumns
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -29,6 +31,8 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.widget.Spinner
+import android.widget.ArrayAdapter
 import android.text.InputType
 import android.content.pm.ApplicationInfo
 import java.io.DataInputStream
@@ -46,6 +50,17 @@ import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import org.json.JSONArray
+import org.json.JSONObject
+import com.journeyapps.barcodescanner.BarcodeEncoder
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.integration.android.IntentIntegrator
+import com.google.zxing.integration.android.IntentResult
+import android.animation.ValueAnimator
+import android.view.animation.LinearInterpolator
+import android.widget.FrameLayout
+import android.content.ActivityNotFoundException
+import java.net.NetworkInterface
+import java.util.Collections
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
@@ -56,22 +71,46 @@ class MainActivity : Activity() {
     private lateinit var progressText: TextView
     private lateinit var progressBar: ProgressBar
     private var deviceIp: String? = null
-    private var pendingShare: Uri? = null
     @Volatile private var busy = false
+    @Volatile private var cancelRequested = false
     private var startReceiverAfterPermission = false
     private var currentPage = "home"
     private var radarView: RadarView? = null
     @Volatile private var scanning = false
     @Volatile private var pauseRequested = false
     @Volatile private var activeSenderSocket: Socket? = null
+    @Volatile private var activeSenderUri: Uri? = null
     private var thermalStatus = PowerManager.THERMAL_STATUS_NONE
     private lateinit var thermalMonitor: ThermalMonitor
     private lateinit var wifiDirectManager: WifiDirectManager
     private var wifiPeers: List<android.net.wifi.p2p.WifiP2pDevice> = emptyList()
-    private var nearbyDevices: List<String> = emptyList()
+    private var nearbyDevices: List<DiscoveredDevice> = emptyList()
     @Volatile private var wifiDirectAddress: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var manualDiscovery = false
+    private lateinit var hotspotManager: HotspotManager
+    private var hotspotCredentials: Pair<String, String>? = null
+    private var startHotspotAfterPermission = false
+    private val dockItems = mutableMapOf<String, LinearLayout>()
+    private val dockIcons = mutableMapOf<String, TextView>()
+    private val dockCaptions = mutableMapOf<String, TextView>()
+    private var approvalReceiverRegistered = false
+    private val approvalReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: Intent?) {
+            if (intent?.action != IncomingApprovals.ACTION_REQUEST) return
+            val id = intent.getStringExtra(IncomingApprovals.EXTRA_ID) ?: return
+            val name = intent.getStringExtra(IncomingApprovals.EXTRA_NAME) ?: "Incoming file"
+            val size = intent.getLongExtra(IncomingApprovals.EXTRA_SIZE, 0L)
+            val sender = intent.getStringExtra(IncomingApprovals.EXTRA_SENDER) ?: "Unknown sender"
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("Approve incoming file?")
+                .setMessage("$name · ${formatSize(size)}\nFrom $sender")
+                .setNegativeButton("Decline") { _, _ -> respondToApproval(id, false) }
+                .setPositiveButton("Approve") { _, _ -> respondToApproval(id, true) }
+                .setOnCancelListener { respondToApproval(id, false) }
+                .show()
+        }
+    }
     private val liveDiscovery = object : Runnable {
         override fun run() {
             if (currentPage == "home" && !scanning) discover(manual = false)
@@ -93,23 +132,38 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         restoreState()
+        hotspotManager = HotspotManager(this)
         thermalMonitor = ThermalMonitor(this) { status ->
             thermalStatus = status
             runOnUiThread {
                 if (currentPage == "control") showPage("control")
+                if (busy && ::progressText.isInitialized) {
+                    progressText.text = if (status >= PowerManager.THERMAL_STATUS_SEVERE) {
+                        "Transfer paused until the device cools."
+                    } else {
+                        "Device temperature is safe; transfer continuing."
+                    }
+                }
             }
         }
         wifiDirectManager = WifiDirectManager(
             this,
             onPeers = { peers ->
                 wifiPeers = peers
+                val direct = peers.mapNotNull { peer ->
+                    val address = peer.deviceAddress ?: return@mapNotNull null
+                    DiscoveredDevice("wifi:$address", peer.deviceName.orEmpty().ifBlank { "Wi-Fi Direct device" }, "Wi-Fi Direct", address)
+                }
+                nearbyDevices = (nearbyDevices.filterNot { it.id.startsWith("wifi:") } + direct).distinctBy { it.address }
                 runOnUiThread { showWifiPeers() }
             },
             onConnection = { address ->
                 if (address != null) {
                     wifiDirectAddress = address
                     deviceIp = address
-                    nearbyDevices = (nearbyDevices + address).distinct()
+                    nearbyDevices = (nearbyDevices + DiscoveredDevice(
+                        "wifi:$address", "Wi-Fi Direct device", "Wi-Fi Direct", address
+                    )).distinctBy { it.address }
                 } else {
                     wifiDirectAddress = null
                 }
@@ -140,11 +194,21 @@ class MainActivity : Activity() {
             else @Suppress("DEPRECATION") registerReceiver(clipboardReceiver, filter)
             clipboardReceiverRegistered = true
         }
+        if (!approvalReceiverRegistered) {
+            val filter = IntentFilter(IncomingApprovals.ACTION_REQUEST)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(approvalReceiver, filter, RECEIVER_NOT_EXPORTED)
+            else @Suppress("DEPRECATION") registerReceiver(approvalReceiver, filter)
+            approvalReceiverRegistered = true
+        }
     }
 
     override fun onStop() {
         mainHandler.removeCallbacks(liveDiscovery)
         thermalMonitor.close()
+        if (approvalReceiverRegistered) {
+            try { unregisterReceiver(approvalReceiver) } catch (_: IllegalArgumentException) { }
+            approvalReceiverRegistered = false
+        }
         super.onStop()
     }
 
@@ -158,9 +222,14 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         wifiDirectManager.close()
+        hotspotManager.stop()
         if (clipboardReceiverRegistered) {
             try { unregisterReceiver(clipboardReceiver) } catch (_: IllegalArgumentException) { }
             clipboardReceiverRegistered = false
+        }
+        if (approvalReceiverRegistered) {
+            try { unregisterReceiver(approvalReceiver) } catch (_: IllegalArgumentException) { }
+            approvalReceiverRegistered = false
         }
         super.onDestroy()
     }
@@ -172,10 +241,11 @@ class MainActivity : Activity() {
     }
 
     private fun buildShell() {
+        val tablet = resources.configuration.smallestScreenWidthDp >= 600
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xFF080D16.toInt())
-            setPadding(dp(18), dp(12), dp(18), dp(10))
+            setPadding(dp(if (tablet) 28 else 18), dp(if (tablet) 18 else 12), dp(if (tablet) 28 else 18), dp(10))
         }
         val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; orientation = LinearLayout.HORIZONTAL }
         val brandDot = TextView(this).apply {
@@ -198,7 +268,9 @@ class MainActivity : Activity() {
 
         val scroll = ScrollView(this).apply { isFillViewport = true; overScrollMode = View.OVER_SCROLL_NEVER }
         body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(12), 0, dp(20)) }
-        scroll.addView(body)
+        val screenWidth = resources.displayMetrics.widthPixels
+        val contentWidth = if (tablet) minOf(screenWidth - dp(56), dp(820)) else -1
+        scroll.addView(body, FrameLayout.LayoutParams(contentWidth, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
         val dock = LinearLayout(this).apply {
@@ -233,10 +305,19 @@ class MainActivity : Activity() {
         item.addView(icon)
         item.addView(caption)
         dock.addView(item, LinearLayout.LayoutParams(0, -1, 1f))
+        dockItems[page] = item
+        dockIcons[page] = icon
+        dockCaptions[page] = caption
     }
 
     private fun showPage(page: String) {
         currentPage = page
+        dockItems.forEach { (id, item) ->
+            val selected = id == page
+            item.background = if (selected) pill(0xFF1A3046.toInt(), 22) else null
+            dockIcons[id]?.setTextColor(if (selected) 0xFF35C7F3.toInt() else 0xFFB6C9DB.toInt())
+            dockCaptions[id]?.setTextColor(if (selected) 0xFF35C7F3.toInt() else 0xFF8298AF.toInt())
+        }
         body.removeAllViews()
         when (page) {
             "home" -> homePage()
@@ -320,26 +401,35 @@ class MainActivity : Activity() {
                 val size = fileSize(uri).takeIf { it >= 0L }?.let(::formatSize) ?: "Size unavailable"
                 row.addView(text("${index + 1}. ${displayName(uri)}\n$size", 12f, 0xFFB4C6D8.toInt(), false),
                     LinearLayout.LayoutParams(0, -2, 1f))
+                row.addView(actionButton("↑", false) { moveQueueItem(index, -1) }.apply { isEnabled = !busy })
+                row.addView(actionButton("↓", false) { moveQueueItem(index, 1) }.apply { isEnabled = !busy })
                 row.addView(actionButton("REMOVE", false) {
                     queue.remove(uri)
                     persistState()
                     showPage("send")
-                })
+                }.apply { isEnabled = !busy })
                 queueCard.addView(row)
             }
             queueCard.addView(actionButton("CLEAR QUEUE", false) {
                 queue.clear()
                 persistState()
                 showPage("send")
-            }, topMargin(5))
+            }.apply { isEnabled = !busy }, topMargin(5))
         }
         queueCard.addView(actionButton("＋   ADD FILES TO QUEUE", false) { openMultiPicker("*/*") })
         queueCard.addView(actionButton("SHARE INSTALLED APP (APK BUNDLE)", false) { showInstalledApps() }, topMargin(8))
-        queueCard.addView(actionButton("BEAM QUEUE", true) { sendQueue() }, topMargin(9))
+        queueCard.addView(actionButton("BEAM QUEUE", true) { sendQueue() }.apply { isEnabled = !busy }, topMargin(9))
         if (busy) queueCard.addView(actionButton("PAUSE CURRENT TRANSFER", false) {
             pauseRequested = true
             activeSenderSocket?.close()
             progressText.text = "Pausing safely; received chunks can be resumed."
+        }, topMargin(8))
+        if (busy) queueCard.addView(actionButton("CANCEL CURRENT FILE", false) {
+            cancelRequested = true
+            activeSenderUri?.let(queue::remove)
+            activeSenderSocket?.close()
+            persistState()
+            progressText.text = "Cancelling current file; remaining queue will stay available."
         }, topMargin(8))
         body.addView(queueCard, topMargin(12))
         progressText = text("Ready when you are.", 12f, 0xFF91A8BE.toInt(), false)
@@ -359,23 +449,81 @@ class MainActivity : Activity() {
         body.addView(text("FLIGHT LOG", 11f, 0xFF45C8F2.toInt(), true))
         body.addView(text("Transfer history", 27f, 0xFFF2F7FC.toInt(), true).apply { setPadding(0, dp(7), 0, dp(12)) })
         val c = card()
+        val query = EditText(this).apply {
+            hint = "Search files or devices"
+            singleLine = true
+            setTextColor(0xFFF1F7FF.toInt())
+            setHintTextColor(0xFF8298AF.toInt())
+        }
+        c.addView(query)
+        val filter = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf("All activity", "Sent", "Received", "Failed")
+            )
+        }
+        c.addView(filter, topMargin(8))
         val historyList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        if (history.isEmpty()) {
-            historyList.addView(text("No transfers recorded yet.", 13f, 0xFFB4C6D8.toInt(), false))
-        } else {
-            history.forEach { entry ->
+        c.addView(historyList)
+        fun renderHistory() {
+            historyList.removeAllViews()
+            val needle = query.text.toString().trim().lowercase()
+            val selectedFilter = filter.selectedItem?.toString().orEmpty()
+            val receiveRecords = ReceiveHistory.list(this)
+                .filter { record ->
+                    (selectedFilter == "All activity" || selectedFilter == "Received" ||
+                        selectedFilter == "Failed" && record.failed) &&
+                        (needle.isBlank() || "${record.name} ${record.sender} ${record.detail}".lowercase().contains(needle))
+                }
+            val sentRecords = history.toList().filter { entry ->
+                (selectedFilter == "All activity" || selectedFilter == "Sent" ||
+                    selectedFilter == "Failed" && entry.startsWith("FAILED")) &&
+                    (needle.isBlank() || entry.lowercase().contains(needle))
+            }
+            if (receiveRecords.isEmpty() && sentRecords.isEmpty()) {
+                historyList.addView(text("No matching transfers.", 13f, 0xFFB4C6D8.toInt(), false))
+                return
+            }
+            receiveRecords.forEach { record ->
+                val date = java.text.DateFormat.getDateTimeInstance()
+                    .format(java.util.Date(record.timestamp))
+                historyList.addView(text(
+                    "${if (record.failed) "FAILED" else "RECEIVED"} · ${record.name} · ${formatSize(record.size)}\n" +
+                        "From ${record.sender} · $date\n${record.detail}",
+                    13f, if (record.failed) 0xFFFFB45E.toInt() else 0xFFB4C6D8.toInt(), false
+                ).apply { setPadding(0, dp(9), 0, dp(5)) })
+                if (!record.failed && record.uri != null) {
+                    val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    actions.addView(actionButton("OPEN", false) { openReceivedFile(record.uri) })
+                    actions.addView(actionButton("SHARE", false) { shareReceivedFile(record.uri) })
+                    historyList.addView(actions)
+                } else if (record.failed) {
+                    historyList.addView(actionButton("REQUEST RETRY FROM SENDER", false) {
+                        if (!ReceiverService.isActive) startReceiverWithPermissionCheck()
+                        toast("Receiver is ready; ask the sender to retry the file")
+                    })
+                }
+            }
+            sentRecords.forEach { entry ->
                 historyList.addView(text(entry, 13f, 0xFFB4C6D8.toInt(), false).apply {
-                    setPadding(0, dp(8), 0, dp(8))
+                    setPadding(0, dp(9), 0, dp(7))
                 })
-                val divider = View(this).apply { setBackgroundColor(0xFF263B50.toInt()) }
-                historyList.addView(divider, LinearLayout.LayoutParams(-1, dp(1)))
+                if (entry.startsWith("FAILED") && queue.isNotEmpty()) {
+                    historyList.addView(actionButton("RETRY QUEUED FILES", false) {
+                        showPage("send")
+                        sendQueue()
+                    })
+                }
             }
         }
-        c.addView(historyList)
-        if (history.isNotEmpty()) {
+        c.addView(actionButton("APPLY SEARCH & FILTER", false) { renderHistory() }, topMargin(8))
+        renderHistory()
+        if (history.isNotEmpty() || ReceiveHistory.list(this).isNotEmpty()) {
             c.addView(actionButton("CLEAR HISTORY", false) {
                 history.clear()
                 persistState()
+                deleteFile("receive-history.json")
                 showPage("history")
             }, topMargin(12))
         }
@@ -408,17 +556,78 @@ class MainActivity : Activity() {
             12f, 0xFF9CB1C5.toInt(), false).apply { setPadding(0, dp(8), 0, 0) })
         info.addView(actionButton("DISCOVER WI-FI DIRECT DEVICES", false) { discoverWifiDirect() }, topMargin(12))
         if (wifiPeers.isNotEmpty()) info.addView(text("${wifiPeers.size} Wi-Fi Direct peer(s) found. Tap one below to connect.", 12f, 0xFF9CB1C5.toInt(), false))
-        info.addView(text("Thermal status: ${ThermalMonitor.label(thermalStatus)}", 12f, 0xFF9CB1C5.toInt(), false)
+        info.addView(text(
+            "Thermal status: " + if (ThermalMonitor.isAvailable()) ThermalMonitor.label(thermalStatus) else "Unavailable on this Android version",
+            12f, 0xFF9CB1C5.toInt(), false
+        )
             .apply { setPadding(0, dp(10), 0, 0) })
         val batteryLevel = batteryLevelPercent()
         info.addView(text(
             "Battery: ${batteryLevel?.let { "$it%" } ?: "unavailable"}" +
-                if (batteryLevel != null && batteryLevel < 15) " · Low battery may interrupt long transfers" else "",
+                if (batteryLevel != null && batteryLevel < 15) " · Low battery warning notification is active" else "",
             12f, if (batteryLevel != null && batteryLevel < 15) 0xFFFFB45E.toInt() else 0xFF9CB1C5.toInt(), false
         ).apply { setPadding(0, dp(8), 0, 0) })
         info.addView(text("Resumable transfers retain authenticated chunks in app-private storage. Existing APKs can be selected above; installed apps are exported with their split APK parts bundled together.",
             12f, 0xFF9CB1C5.toInt(), false).apply { setPadding(0, dp(9), 0, 0) })
         body.addView(info, topMargin(12))
+        val pairing = card()
+        pairing.addView(text("PAIRING & TRUSTED DEVICES", 11f, 0xFF45C8F2.toInt(), true))
+        pairing.addView(text(
+            "QR pairing codes contain this device's address and shared PIN. Only scan or share a code with someone you intend to pair.",
+            12f, 0xFF9CB1C5.toInt(), false
+        ).apply { setPadding(0, dp(8), 0, 0) })
+        pairing.addView(actionButton("SHOW MY PAIRING QR", false) { showPairingQr() }, topMargin(9))
+        pairing.addView(actionButton("SCAN PAIRING QR", false) { scanPairingQr() }, topMargin(8))
+        pairing.addView(actionButton("MANAGE TRUSTED DEVICES", false) { manageTrustedDevices() }, topMargin(8))
+        body.addView(pairing, topMargin(12))
+
+        val network = card()
+        network.addView(text("NETWORK FALLBACK", 11f, 0xFF45C8F2.toInt(), true))
+        network.addView(text(
+            "A temporary local-only hotspot lets another device join when no shared Wi-Fi network is available.",
+            12f, 0xFF9CB1C5.toInt(), false
+        ).apply { setPadding(0, dp(8), 0, 0) })
+        val hotspotLabel = if (hotspotManager.isActive) "STOP LOCAL HOTSPOT" else "START LOCAL HOTSPOT"
+        network.addView(actionButton(hotspotLabel, false) { toggleHotspot() }, topMargin(9))
+        hotspotCredentials?.let { (ssid, password) ->
+            network.addView(text("Network: $ssid\nPassword: $password", 12f, 0xFFB4C6D8.toInt(), false)
+                .apply { setPadding(0, dp(8), 0, 0) })
+        }
+        body.addView(network, topMargin(12))
+
+        val settings = card()
+        settings.addView(text("RECEIVE SETTINGS", 11f, 0xFF45C8F2.toInt(), true))
+        val settingsPrefs = getSharedPreferences("dropsync_settings", MODE_PRIVATE)
+        val autoRetry = CheckBox(this).apply {
+            text = "Automatically retry a failed outgoing file once"
+            setTextColor(0xFFB4C6D8.toInt())
+            isChecked = settingsPrefs.getBoolean("auto_retry", false)
+            setOnCheckedChangeListener { _, checked ->
+                settingsPrefs.edit().putBoolean("auto_retry", checked).apply()
+            }
+        }
+        settings.addView(autoRetry)
+        val approvalPolicy = settingsPrefs.getString("approval_policy", "always")
+        settings.addView(text(
+            "Incoming files: " + when (approvalPolicy) {
+                "never" -> "auto-approve"
+                "trusted" -> "prompt for untrusted devices"
+                else -> "always ask"
+            },
+            12f, 0xFF9CB1C5.toInt(), false
+        ).apply { setPadding(0, dp(7), 0, 0) })
+        settings.addView(actionButton("CHANGE APPROVAL POLICY", false) { chooseApprovalPolicy() }, topMargin(8))
+        val saveUri = settingsPrefs.getString("save_tree_uri", null)
+        settings.addView(text(
+            "Save location: " + if (saveUri == null) "Downloads/DropSync" else "custom folder selected",
+            12f, 0xFF9CB1C5.toInt(), false
+        ).apply { setPadding(0, dp(7), 0, 0) })
+        settings.addView(actionButton("CHOOSE SAVE LOCATION", false) { chooseSaveLocation() }, topMargin(8))
+        if (saveUri != null) settings.addView(actionButton("USE DEFAULT DOWNLOADS FOLDER", false) {
+            settingsPrefs.edit().remove("save_tree_uri").apply()
+            showPage("control")
+        }, topMargin(8))
+        body.addView(settings, topMargin(12))
         refreshReceiverButton()
     }
 
@@ -478,7 +687,7 @@ class MainActivity : Activity() {
         radarView?.invalidate()
         if (::status.isInitialized) status.text = "Scanning nearby for DropSync..."
         thread {
-            val found = linkedSetOf<String>()
+            val found = linkedMapOf<String, DiscoveredDevice>()
             var failure: String? = null
             try {
                 DatagramSocket().use { socket ->
@@ -494,8 +703,24 @@ class MainActivity : Activity() {
                             val packet = DatagramPacket(buffer, buffer.size)
                             try {
                                 socket.receive(packet)
-                                if (String(packet.data, 0, packet.length) == "DROPSYNC_HERE") {
-                                    packet.address.hostAddress?.let(found::add)
+                                val message = String(packet.data, 0, packet.length)
+                                val address = packet.address.hostAddress
+                                if (address != null) {
+                                    val discovered = try {
+                                        val json = JSONObject(message)
+                                        if (json.optString("type") != "DROPSYNC_HERE") null
+                                        else DiscoveredDevice(
+                                            json.optString("id", address),
+                                            json.optString("name", "DropSync device"),
+                                            json.optString("model", "Android"),
+                                            address
+                                        )
+                                    } catch (_: org.json.JSONException) {
+                                        if (message == "DROPSYNC_HERE") {
+                                            DiscoveredDevice(address, "DropSync device", "Android", address)
+                                        } else null
+                                    }
+                                    if (discovered != null) found[address] = discovered
                                 }
                             } catch (_: java.net.SocketTimeoutException) {
                                 break
@@ -506,13 +731,16 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
                 failure = e.message ?: "network error"
             }
-            nearbyDevices = (found + listOfNotNull(wifiDirectAddress)).toList()
-            if (deviceIp !in nearbyDevices) deviceIp = nearbyDevices.firstOrNull()
+            val direct = wifiDirectAddress?.let {
+                DiscoveredDevice("wifi:$it", "Wi-Fi Direct device", "Wi-Fi Direct", it)
+            }
+            nearbyDevices = (found.values + listOfNotNull(direct)).distinctBy { it.address }
+            if (deviceIp !in nearbyDevices.map { it.address }) deviceIp = nearbyDevices.firstOrNull()?.address
             scanning = false
             runOnUiThread {
                 radarView?.invalidate()
                 if (::status.isInitialized) status.text = when {
-                    nearbyDevices.isNotEmpty() -> "${nearbyDevices.size} receiver(s) found: ${nearbyDevices.joinToString()}"
+                    nearbyDevices.isNotEmpty() -> "${nearbyDevices.size} receiver(s) found: ${nearbyDevices.joinToString { it.toString() }}"
                     failure != null -> "Discovery failed: $failure"
                     else -> "No device found. Turn receiving ON on the other device and use the same Wi-Fi."
                 }
@@ -526,10 +754,10 @@ class MainActivity : Activity() {
         if (devices.isEmpty()) return
         AlertDialog.Builder(this)
             .setTitle("Nearby DropSync devices")
-            .setItems(devices.toTypedArray()) { _, index ->
-                deviceIp = devices[index]
+            .setItems(devices.map { it.toString() }.toTypedArray()) { _, index ->
+                deviceIp = devices[index].address
                 radarView?.invalidate()
-                if (::status.isInitialized) status.text = "Selected receiver: $deviceIp"
+                if (::status.isInitialized) status.text = "Selected receiver: ${devices[index]}"
             }
             .setNegativeButton("Keep current", null)
             .show()
@@ -548,6 +776,25 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated by Android")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        val scanResult: IntentResult? = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
+        if (scanResult != null) {
+            if (!scanResult.contents.isNullOrBlank()) handlePairingCode(scanResult.contents)
+            return
+        }
+        if (requestCode == 102 && resultCode == RESULT_OK && data?.data != null) {
+            val uri = data.data!!
+            val flags = data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            try {
+                contentResolver.takePersistableUriPermission(uri, flags)
+                getSharedPreferences("dropsync_settings", MODE_PRIVATE).edit()
+                    .putString("save_tree_uri", uri.toString()).apply()
+                toast("Save location updated")
+                showPage("control")
+            } catch (e: SecurityException) {
+                toast("Android did not grant persistent access to that folder")
+            }
+            return
+        }
         if (requestCode == 101 && resultCode == RESULT_OK && data != null) {
             val selected = ArrayList<Uri>()
             data.clipData?.let { clip ->
@@ -578,31 +825,53 @@ class MainActivity : Activity() {
         val items = queue.toList()
         busy = true
         pauseRequested = false
+        cancelRequested = false
         showPage("send")
         thread {
             var completed = 0
             var failed = 0
             for (uri in items) {
-                if (pauseRequested) break
+                if (pauseRequested || cancelRequested) break
+                activeSenderUri = uri
                 val itemStartedAt = System.currentTimeMillis()
                 var transferredBytes = 0L
                 try {
-                    sendOne(uri) { sent, total ->
-                        transferredBytes = sent
-                        runOnUiThread {
-                            val elapsedMillis = System.currentTimeMillis() - itemStartedAt
-                            val speed = if (elapsedMillis >= 1_000L) {
-                                (sent.toDouble() * 1_000.0 / elapsedMillis).toLong()
-                            } else 0L
-                            val eta = if (total > sent && speed > 0L) {
-                                " · ETA ${formatDuration((total - sent) / speed)}"
-                            } else ""
-                            if (::progressText.isInitialized) progressText.text =
-                                "Sending " + (completed + 1) + "/" + items.size + "  ·  " +
-                                formatSize(sent) + (if (total > 0) " / " + formatSize(total) else "") +
-                                (if (speed > 0L) " · " + formatSize(speed) + "/s" else "") + eta
-                            if (::progressBar.isInitialized && total > 0) progressBar.progress =
-                                ((sent.toDouble() * 100.0) / total).toInt().coerceIn(0, 100)
+                    var attempt = 0
+                    while (true) {
+                        try {
+                            sendOne(uri) { sent, total ->
+                                transferredBytes = sent
+                                runOnUiThread {
+                                    val elapsedMillis = System.currentTimeMillis() - itemStartedAt
+                                    val speed = if (elapsedMillis >= 1_000L) {
+                                        (sent.toDouble() * 1_000.0 / elapsedMillis).toLong()
+                                    } else 0L
+                                    val eta = if (total > sent && speed > 0L) {
+                                        " · ETA ${formatDuration((total - sent) / speed)}"
+                                    } else ""
+                                    if (::progressText.isInitialized) progressText.text =
+                                        "Sending " + (completed + 1) + "/" + items.size + "  ·  " +
+                                            formatSize(sent) + (if (total > 0) " / " + formatSize(total) else "") +
+                                            (if (speed > 0L) " · " + formatSize(speed) + "/s" else "") + eta
+                                    if (::progressBar.isInitialized && total > 0) progressBar.progress =
+                                        ((sent.toDouble() * 100.0) / total).toInt().coerceIn(0, 100)
+                                }
+                            }
+                            break
+                        } catch (e: Exception) {
+                            val retryEnabled = getSharedPreferences("dropsync_settings", MODE_PRIVATE)
+                                .getBoolean("auto_retry", false)
+                            if (retryEnabled && e is java.io.IOException && attempt == 0 &&
+                                !pauseRequested && !cancelRequested) {
+                                attempt++
+                                runOnUiThread {
+                                    if (::progressText.isInitialized) progressText.text =
+                                        "Retrying ${displayName(uri)} once…"
+                                }
+                                Thread.sleep(1_000L)
+                            } else {
+                                throw e
+                            }
                         }
                     }
                     completed++
@@ -616,9 +885,15 @@ class MainActivity : Activity() {
                         persistState()
                         break
                     }
+                    if (cancelRequested) {
+                        queue.remove(uri)
+                        persistState()
+                        break
+                    }
                     failed++
                     addHistory("FAILED  ·  ${displayName(uri)}  ·  ${formatSize(transferredBytes)} sent  ·  ${e.message ?: "Transfer failed"}  ·  ${deviceIp ?: "unknown device"}  ·  ${java.text.DateFormat.getDateTimeInstance().format(java.util.Date())}")
                 }
+                activeSenderUri = null
                 persistState()
                 val elapsedSeconds = ((System.currentTimeMillis() - itemStartedAt) / 1000L).coerceAtLeast(1L)
                 runOnUiThread {
@@ -629,6 +904,8 @@ class MainActivity : Activity() {
             runOnUiThread {
                 busy = false
                 pauseRequested = false
+                cancelRequested = false
+                activeSenderUri = null
                 if (::progressText.isInitialized) progressText.text =
                     if (queue.isNotEmpty()) "Paused or finished: $completed completed · $failed failed · ${queue.size} queued. Tap Beam Queue to resume."
                     else "Queue finished: $completed completed · $failed failed."
@@ -647,7 +924,7 @@ class MainActivity : Activity() {
             Socket().use { socket ->
                 activeSenderSocket = socket
                 socket.connect(java.net.InetSocketAddress(ip, 45455), 10000)
-                socket.soTimeout = 120_000
+                socket.soTimeout = 600_000
                 val channel = SecureChannel.client(socket, PairingPin.get(this))
                 if (size < 0L) throw IllegalStateException("This provider does not report file size; cannot verify transfer")
                 val hash = MessageDigest.getInstance("SHA-256")
@@ -662,6 +939,8 @@ class MainActivity : Activity() {
                         output.writeUTF(name)
                         output.writeLong(size)
                         output.write(fileHash)
+                        output.writeUTF(DeviceDirectory.localId(this@MainActivity))
+                        output.writeUTF(DeviceDirectory.localName(this@MainActivity))
                     }
                     bytes.toByteArray()
                 })
@@ -674,6 +953,8 @@ class MainActivity : Activity() {
                     val buffer = ByteArray(256 * 1024)
                     while (sent < size) {
                         if (pauseRequested) throw java.io.IOException("Transfer paused")
+                        if (cancelRequested) throw java.io.IOException("Transfer cancelled")
+                        ThermalMonitor.pauseUntilSafe(this) { pauseRequested || cancelRequested }
                         ThermalMonitor.throttle(this)
                         val count = input.read(buffer, 0, minOf(buffer.size.toLong(), size - sent).toInt())
                         if (count < 0) throw IllegalStateException("File read incomplete")
@@ -706,12 +987,259 @@ class MainActivity : Activity() {
             val uri = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
                       else @Suppress("DEPRECATION") (intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri)
             if (uri != null) {
-                pendingShare = uri
                 if (!queue.contains(uri)) queue.add(uri)
                 persistState()
                 showPage("send")
                 toast("Shared file added to Orbit Queue")
             }
+        }
+    }
+
+    private fun moveQueueItem(index: Int, direction: Int) {
+        val target = index + direction
+        synchronized(queue) {
+            if (index !in queue.indices || target !in queue.indices) return
+            java.util.Collections.swap(queue, index, target)
+            persistState()
+        }
+        showPage("send")
+    }
+
+    private fun showPairingQr() {
+        val pin = PairingPin.get(this)
+        if (!pin.matches(Regex("[0-9]{6,12}"))) {
+            toast("Set a 6–12 digit pairing PIN first")
+            setPairingPin()
+            return
+        }
+        val address = localIpv4Address()
+        if (address == null) {
+            toast("No local IPv4 address is available. Join Wi-Fi or start the local hotspot first.")
+            return
+        }
+        val code = JSONObject()
+            .put("type", "dropsync-pair")
+            .put("version", 1)
+            .put("id", DeviceDirectory.localId(this))
+            .put("name", DeviceDirectory.localName(this))
+            .put("model", Build.MODEL.orEmpty())
+            .put("address", address)
+            .put("pin", pin)
+            .toString()
+        try {
+            val bitmap: Bitmap = BarcodeEncoder().encodeBitmap(code, BarcodeFormat.QR_CODE, 840, 840)
+            val image = ImageView(this).apply {
+                setImageBitmap(bitmap)
+                adjustViewBounds = true
+                setPadding(dp(20), dp(16), dp(20), dp(8))
+            }
+            AlertDialog.Builder(this)
+                .setTitle("Scan to pair")
+                .setMessage("This QR contains your local address and shared PIN. Only show it to the device you want to pair.")
+                .setView(image)
+                .setPositiveButton("Done", null)
+                .show()
+        } catch (e: Exception) {
+            toast("Could not generate pairing QR: ${e.message ?: "QR encoder failed"}")
+        }
+    }
+
+    private fun scanPairingQr() {
+        IntentIntegrator(this)
+            .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+            .setPrompt("Scan a DropSync pairing code")
+            .setBeepEnabled(false)
+            .setOrientationLocked(false)
+            .initiateScan()
+    }
+
+    private fun handlePairingCode(contents: String) {
+        try {
+            require(contents.length <= 2_048) { "Pairing code is too large" }
+            val code = JSONObject(contents)
+            require(code.optString("type") == "dropsync-pair" && code.optInt("version") == 1) {
+                "This is not a supported DropSync pairing code"
+            }
+            val id = code.getString("id")
+            val name = code.getString("name").take(80)
+            val model = code.optString("model", "Android").take(80)
+            val address = code.getString("address")
+            val pin = code.getString("pin")
+            require(id.isNotBlank() && id != DeviceDirectory.localId(this)) { "Cannot pair this device with itself" }
+            require(isIpv4Address(address)) { "Pairing code contains an invalid local address" }
+            require(pin.matches(Regex("[0-9]{6,12}"))) { "Pairing code contains an invalid PIN" }
+            AlertDialog.Builder(this)
+                .setTitle("Trust $name?")
+                .setMessage("$model\n$address\n\nThe shared pairing PIN will be saved on this device. Transfers still use the authenticated secure channel.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Pair & trust") { _, _ ->
+                    try {
+                        PairingPin.set(this, pin)
+                        DeviceDirectory.trust(this, TrustedDevice(id, name, model, address, System.currentTimeMillis()))
+                        deviceIp = address
+                        nearbyDevices = (nearbyDevices + DiscoveredDevice(id, name, model, address))
+                            .distinctBy { it.address }
+                        persistState()
+                        showPage("home")
+                        toast("Paired with $name")
+                    } catch (e: Exception) {
+                        toast(e.message ?: "Could not save pairing")
+                    }
+                }
+                .show()
+        } catch (e: Exception) {
+            toast(e.message ?: "Invalid pairing code")
+        }
+    }
+
+    private fun manageTrustedDevices() {
+        val devices = DeviceDirectory.trusted(this)
+        if (devices.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("Trusted devices")
+                .setMessage("No trusted devices yet. Scan a DropSync pairing QR to add one.")
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Trusted devices")
+            .setItems(devices.map { it.toString() }.toTypedArray()) { _, index ->
+                val device = devices[index]
+                AlertDialog.Builder(this)
+                    .setTitle("Forget ${device.name}?")
+                    .setMessage("Future transfers from this device will follow the incoming approval policy.")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Forget") { _, _ ->
+                        DeviceDirectory.forget(this, device.id)
+                        toast("${device.name} removed from trusted devices")
+                    }
+                    .show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun chooseApprovalPolicy() {
+        val values = arrayOf(
+            "Always ask before receiving files",
+            "Auto-approve trusted devices only",
+            "Auto-approve all incoming files"
+        )
+        val keys = arrayOf("always", "trusted", "never")
+        val preferences = getSharedPreferences("dropsync_settings", MODE_PRIVATE)
+        val current = keys.indexOf(preferences.getString("approval_policy", "always")).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("Incoming file approval")
+            .setSingleChoiceItems(values, current) { dialog, which ->
+                preferences.edit().putString("approval_policy", keys[which]).apply()
+                dialog.dismiss()
+                showPage("control")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun chooseSaveLocation() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        try {
+            startActivityForResult(intent, 102)
+        } catch (_: ActivityNotFoundException) {
+            toast("No folder picker is available on this device")
+        }
+    }
+
+    private fun toggleHotspot() {
+        if (hotspotManager.isActive) {
+            hotspotManager.stop()
+            hotspotCredentials = null
+            showPage("control")
+            toast("Local hotspot stopped")
+            return
+        }
+        val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
+            else Manifest.permission.ACCESS_FINE_LOCATION
+        if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+            startHotspotAfterPermission = true
+            requestPermissions(arrayOf(permission), 402)
+            return
+        }
+        hotspotManager.start(
+            onReady = { ssid, password ->
+                runOnUiThread {
+                    hotspotCredentials = ssid to password
+                    showPage("control")
+                    AlertDialog.Builder(this)
+                        .setTitle("Local hotspot ready")
+                        .setMessage("Join Wi-Fi network \"$ssid\" with password:\n$password\n\nThen turn receiving ON and discover the device.")
+                        .setPositiveButton("OK", null)
+                        .show()
+                }
+            },
+            onError = { message -> runOnUiThread { toast(message) } }
+        )
+    }
+
+    private fun respondToApproval(id: String, approved: Boolean) {
+        val intent = Intent(this, ReceiverService::class.java)
+            .setAction(IncomingApprovals.ACTION_DECISION)
+            .putExtra(IncomingApprovals.EXTRA_ID, id)
+            .putExtra(IncomingApprovals.EXTRA_APPROVED, approved)
+        try {
+            startService(intent)
+        } catch (e: Exception) {
+            toast("Could not submit file approval: ${e.message ?: "receiver service unavailable"}")
+        }
+    }
+
+    private fun localIpv4Address(): String? {
+        return try {
+            val interfaces = Collections.list(NetworkInterface.getNetworkInterfaces())
+            interfaces.asSequence()
+                .filter { it.isUp && !it.isLoopback }
+                .sortedBy { if (it.name.startsWith("wlan") || it.name.startsWith("p2p")) 0 else 1 }
+                .flatMap { Collections.list(it.inetAddresses).asSequence() }
+                .firstOrNull { it is InetAddress && it is java.net.Inet4Address && it.isSiteLocalAddress }
+                ?.hostAddress
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun isIpv4Address(value: String): Boolean {
+        val parts = value.split('.')
+        return parts.size == 4 && parts.all { part ->
+            part.isNotEmpty() && part.length <= 3 && part.all(Char::isDigit) &&
+                part.toIntOrNull()?.let { it in 0..255 } == true
+        }
+    }
+
+    private fun openReceivedFile(uri: Uri) {
+        try {
+            val mime = contentResolver.getType(uri) ?: "*/*"
+            startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        } catch (_: ActivityNotFoundException) {
+            toast("No app can open this file")
+        } catch (e: Exception) {
+            toast("Could not open file: ${e.message ?: "access denied"}")
+        }
+    }
+
+    private fun shareReceivedFile(uri: Uri) {
+        val mime = contentResolver.getType(uri) ?: "*/*"
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivity(Intent.createChooser(send, "Share received file"))
+        } catch (_: ActivityNotFoundException) {
+            toast("No app can share this file")
         }
     }
 
@@ -758,56 +1286,6 @@ class MainActivity : Activity() {
                     try {
                         val ip = deviceIp ?: throw IllegalStateException("Find a receiver first")
                         ClipboardTransfer.send(ip, PairingPin.get(this), text)
-                        runOnUiThread { toast("Encrypted clipboard sent; receiver approval is required") }
-                    } catch (e: Exception) {
-                        runOnUiThread { toast(e.message ?: "Clipboard transfer failed") }
-                    }
-                }
-            }
-            .show()
-    }
-
-    private fun sendClipboardLegacy() {
-        val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
-        if (text.isNullOrBlank()) {
-            toast("Clipboard is empty")
-            return
-        }
-        if (text.toByteArray(Charsets.UTF_8).size > 32_768) {
-            toast("Clipboard text is limited to 32 KiB")
-            return
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Preview clipboard text")
-            .setMessage(text)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Send securely") { _, _ ->
-                thread {
-                    try {
-                        val ip = deviceIp ?: throw IllegalStateException("Find a receiver first")
-                        val channel = Socket().use { socket ->
-                            socket.connect(java.net.InetSocketAddress(ip, 45455), 10_000)
-                            socket.soTimeout = 30_000
-                            SecureChannel.client(socket, PairingPin.get(this))
-                        }
-                        val socket = Socket()
-                        socket.connect(java.net.InetSocketAddress(ip, 45455), 10_000)
-                        socket.soTimeout = 30_000
-                        socket.use { secureSocket ->
-                            val secure = SecureChannel.client(secureSocket, PairingPin.get(this))
-                            val encoded = text.toByteArray(Charsets.UTF_8)
-                            secure.send(ByteArrayOutputStream().use { bytes ->
-                                DataOutputStream(bytes).use { out ->
-                                    out.writeUTF("CLIPBOARD")
-                                    out.writeInt(encoded.size)
-                                    out.write(encoded)
-                                }
-                                bytes.toByteArray()
-                            })
-                            val reply = readResponse(secure.receive())
-                            if (!reply.ok) throw IllegalStateException(reply.message)
-                        }
                         runOnUiThread { toast("Encrypted clipboard sent; receiver approval is required") }
                     } catch (e: Exception) {
                         runOnUiThread { toast(e.message ?: "Clipboard transfer failed") }
@@ -1067,6 +1545,12 @@ class MainActivity : Activity() {
             if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) discoverWifiDirect()
             else toast("Nearby-device permission is required for Wi-Fi Direct discovery")
         }
+        if (requestCode == 402) {
+            val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+            if (startHotspotAfterPermission && granted) toggleHotspot()
+            else if (!granted) toast("Nearby-device permission is required for the local hotspot")
+            startHotspotAfterPermission = false
+        }
         if (requestCode == 301) {
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             if (startReceiverAfterPermission && granted) startReceiver()
@@ -1112,6 +1596,27 @@ class MainActivity : Activity() {
 
     private inner class RadarView(context: android.content.Context) : View(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private var pulse = 0f
+        private val pulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 2_200L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            addUpdateListener {
+                pulse = it.animatedValue as Float
+                invalidate()
+            }
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            if (!pulseAnimator.isStarted) pulseAnimator.start()
+        }
+
+        override fun onDetachedFromWindow() {
+            pulseAnimator.cancel()
+            super.onDetachedFromWindow()
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val cx = width / 2f
@@ -1120,28 +1625,33 @@ class MainActivity : Activity() {
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = dp(1).toFloat()
             paint.color = 0xFF263A50.toInt()
-            canvas.drawCircle(cx, cy, r, paint)
+            canvas.drawCircle(cx, cy, r * (0.94f + 0.06f * pulse), paint)
             paint.color = 0xFF1B526C.toInt()
-            canvas.drawCircle(cx, cy, r * 0.67f, paint)
+            canvas.drawCircle(cx, cy, r * (0.65f + 0.04f * pulse), paint)
             paint.color = 0xFF2BC5F4.toInt()
             paint.strokeWidth = dp(2).toFloat()
-            canvas.drawCircle(cx, cy, r * 0.36f, paint)
+            canvas.drawCircle(cx, cy, r * (0.31f + 0.05f * pulse), paint)
+            paint.color = 0xFF2BC5F4.toInt()
+            paint.alpha = ((1f - pulse) * 90).toInt()
+            paint.strokeWidth = dp(2).toFloat()
+            canvas.drawCircle(cx, cy, r * (0.55f + 0.4f * pulse), paint)
+            paint.alpha = 255
             paint.style = Paint.Style.FILL
-            if (deviceIp != null) {
-                paint.color = 0xFF2BC5F4.toInt()
-                canvas.drawCircle(cx + r * 0.64f, cy - r * 0.57f, dp(12).toFloat(), paint)
-                paint.strokeWidth = dp(2).toFloat()
-                canvas.drawLine(cx, cy, cx + r * 0.64f, cy - r * 0.57f, paint)
-            }
             nearbyDevices.forEachIndexed { index, _ ->
                 val angle = (2.0 * Math.PI * index / nearbyDevices.size) - Math.PI / 2.0
-                paint.color = if (nearbyDevices[index] == deviceIp) 0xFF2BC5F4.toInt() else 0xFF91A8BE.toInt()
+                val x = cx + (r * 0.76f * kotlin.math.cos(angle)).toFloat()
+                val y = cy + (r * 0.76f * kotlin.math.sin(angle)).toFloat()
+                val device = nearbyDevices[index]
+                paint.color = if (device.address == deviceIp) 0xFF2BC5F4.toInt() else 0xFF91A8BE.toInt()
                 canvas.drawCircle(
-                    cx + (r * 0.76f * kotlin.math.cos(angle)).toFloat(),
-                    cy + (r * 0.76f * kotlin.math.sin(angle)).toFloat(),
-                    dp(6).toFloat(),
+                    x, y,
+                    dp(if (device.address == deviceIp) 7 else 5).toFloat(),
                     paint
                 )
+                paint.color = 0xFFB4C6D8.toInt()
+                paint.textAlign = if (kotlin.math.cos(angle) < 0) Paint.Align.RIGHT else Paint.Align.LEFT
+                paint.textSize = dp(9).toFloat()
+                canvas.drawText(device.name.take(12), x + if (kotlin.math.cos(angle) < 0) -dp(9) else dp(9), y, paint)
             }
             paint.style = Paint.Style.FILL
             paint.color = 0xFFF0F7FF.toInt()

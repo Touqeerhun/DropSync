@@ -247,9 +247,4 @@ internal object PairingPin {
         return keyStore.getKey(KEY_ALIAS, null)
             ?: throw IllegalStateException("Could not retrieve pairing key from Android Keystore")
     }
-
-    internal object ClipboardInbox {
-        const val ACTION = "com.touqeer.dropsync.CLIPBOARD_PENDING"
-        @Volatile var pendingText: String? = null
-    }
 }
