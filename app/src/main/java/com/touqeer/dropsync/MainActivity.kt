@@ -26,6 +26,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.Socket
 import java.security.MessageDigest
+import org.json.JSONArray
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
@@ -40,11 +41,15 @@ class MainActivity : Activity() {
     @Volatile private var busy = false
     private var startReceiverAfterPermission = false
     private var currentPage = "home"
+    private var radarView: RadarView? = null
+    @Volatile private var scanning = false
     private val queue = java.util.concurrent.CopyOnWriteArrayList<Uri>()
     private val history = java.util.concurrent.CopyOnWriteArrayList<String>()
+    private val stateStore by lazy { getSharedPreferences("dropsync_state", MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        restoreState()
         window.statusBarColor = 0xFF080D16.toInt()
         window.navigationBarColor = 0xFF080D16.toInt()
         window.decorView.systemUiVisibility = 0
@@ -141,7 +146,8 @@ class MainActivity : Activity() {
         })
         body.addView(text("Direct device-to-device transfer over your local network.", 13f, 0xFF91A8BE.toInt(), false))
         val radarCard = card()
-        radarCard.addView(RadarView(this), LinearLayout.LayoutParams(-1, dp(270)))
+        radarView = RadarView(this)
+        radarCard.addView(radarView, LinearLayout.LayoutParams(-1, dp(270)))
         radarCard.addView(text(
             if (deviceIp == null) "NO DEVICE PAIRED" else "DEVICE FOUND  •  " + deviceIp,
             11f, 0xFF4BCDF5.toInt(), true
@@ -190,10 +196,35 @@ class MainActivity : Activity() {
         })
         body.addView(clipboard, topMargin(12))
         val queueCard = card()
-        queueCard.addView(text("ORBIT QUEUE  ·  " + queue.size + " FILES", 11f, 0xFF45C8F2.toInt(), true))
-        queueCard.addView(text(if (queue.isEmpty()) "Your selected files will appear here." else queue.joinToString("\n") { displayName(it) }, 12f, 0xFFB4C6D8.toInt(), false).apply {
-            setPadding(0, dp(9), 0, dp(10))
-        })
+        val queueBytes = queue.sumOf { fileSize(it).coerceAtLeast(0L) }
+        queueCard.addView(text("ORBIT QUEUE  ·  " + queue.size + " FILES  ·  " + formatSize(queueBytes), 11f, 0xFF45C8F2.toInt(), true))
+        if (queue.isEmpty()) {
+            queueCard.addView(text("Your selected files will appear here.", 12f, 0xFFB4C6D8.toInt(), false).apply {
+                setPadding(0, dp(9), 0, dp(10))
+            })
+        } else {
+            queue.toList().forEachIndexed { index, uri ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(7), 0, dp(7))
+                }
+                val size = fileSize(uri).takeIf { it >= 0L }?.let(::formatSize) ?: "Size unavailable"
+                row.addView(text("${index + 1}. ${displayName(uri)}\n$size", 12f, 0xFFB4C6D8.toInt(), false),
+                    LinearLayout.LayoutParams(0, -2, 1f))
+                row.addView(actionButton("REMOVE", false) {
+                    queue.remove(uri)
+                    persistState()
+                    showPage("send")
+                })
+                queueCard.addView(row)
+            }
+            queueCard.addView(actionButton("CLEAR QUEUE", false) {
+                queue.clear()
+                persistState()
+                showPage("send")
+            }, topMargin(5))
+        }
         queueCard.addView(actionButton("＋   ADD FILES TO QUEUE", false) { openMultiPicker("*/*") })
         queueCard.addView(actionButton("BEAM QUEUE", true) { sendQueue() }, topMargin(9))
         body.addView(queueCard, topMargin(12))
@@ -214,7 +245,26 @@ class MainActivity : Activity() {
         body.addView(text("FLIGHT LOG", 11f, 0xFF45C8F2.toInt(), true))
         body.addView(text("Transfer history", 27f, 0xFFF2F7FC.toInt(), true).apply { setPadding(0, dp(7), 0, dp(12)) })
         val c = card()
-        c.addView(text(if (history.isEmpty()) "No completed transfers yet." else history.joinToString("\n\n"), 13f, 0xFFB4C6D8.toInt(), false))
+        val historyList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (history.isEmpty()) {
+            historyList.addView(text("No transfers recorded yet.", 13f, 0xFFB4C6D8.toInt(), false))
+        } else {
+            history.forEach { entry ->
+                historyList.addView(text(entry, 13f, 0xFFB4C6D8.toInt(), false).apply {
+                    setPadding(0, dp(8), 0, dp(8))
+                })
+                val divider = View(this).apply { setBackgroundColor(0xFF263B50.toInt()) }
+                historyList.addView(divider, LinearLayout.LayoutParams(-1, dp(1)))
+            }
+        }
+        c.addView(historyList)
+        if (history.isNotEmpty()) {
+            c.addView(actionButton("CLEAR HISTORY", false) {
+                history.clear()
+                persistState()
+                showPage("history")
+            }, topMargin(12))
+        }
         body.addView(c)
     }
 
@@ -233,6 +283,15 @@ class MainActivity : Activity() {
             setPadding(0, dp(12), 0, 0)
         })
         body.addView(c)
+        val info = card()
+        info.addView(text("TRANSFER & PRIVACY", 11f, 0xFF45C8F2.toInt(), true))
+        info.addView(text(
+            "Files are streamed directly over your local network and checked with SHA-256 before they become visible. The current DROPSYNC2 transport is not encrypted or authenticated; use only a trusted private network and do not send sensitive files.",
+            12f, 0xFF9CB1C5.toInt(), false
+        ).apply { setPadding(0, dp(9), 0, 0) })
+        info.addView(text("QR/PIN pairing, Wi-Fi Direct, pause/resume, and clipboard transfer are not available in this build.",
+            12f, 0xFF9CB1C5.toInt(), false).apply { setPadding(0, dp(9), 0, 0) })
+        body.addView(info, topMargin(12))
         refreshReceiverButton()
     }
 
@@ -282,10 +341,14 @@ class MainActivity : Activity() {
     }
 
     private fun discover() {
-        if (busy) return
+        if (busy || scanning) return
+        scanning = true
+        deviceIp = null
+        radarView?.invalidate()
         if (::status.isInitialized) status.text = "Scanning nearby for DropSync..."
         thread {
             var found: String? = null
+            var failure: String? = null
             try {
                 DatagramSocket().use { socket ->
                     socket.broadcast = true
@@ -304,10 +367,18 @@ class MainActivity : Activity() {
                         } catch (_: java.net.SocketTimeoutException) { }
                     }
                 }
-            } catch (_: Exception) { }
+            } catch (e: Exception) {
+                failure = e.message ?: "network error"
+            }
             deviceIp = found
+            scanning = false
             runOnUiThread {
-                if (::status.isInitialized) status.text = if (found != null) "Connected on local network: " + found else "No device found. Turn receiving ON on the other device and use the same Wi-Fi."
+                radarView?.invalidate()
+                if (::status.isInitialized) status.text = when {
+                    found != null -> "Receiver found on local network: $found"
+                    failure != null -> "Discovery failed: $failure"
+                    else -> "No device found. Turn receiving ON on the other device and use the same Wi-Fi."
+                }
                 if (found != null) toast("DropSync device found")
             }
         }
@@ -332,7 +403,18 @@ class MainActivity : Activity() {
                 for (i in 0 until clip.itemCount) selected.add(clip.getItemAt(i).uri)
             }
             if (selected.isEmpty()) data.data?.let { selected.add(it) }
-            queue.addAll(selected)
+            val granted = data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION
+            if (granted != 0) selected.forEach { uri ->
+                try {
+                    contentResolver.takePersistableUriPermission(uri, granted)
+                } catch (_: SecurityException) {
+                    // Some document providers grant a temporary, non-persistable URI.
+                }
+            }
+            selected.forEach { uri ->
+                if (!queue.contains(uri)) queue.add(uri)
+            }
+            persistState()
             showPage("send")
             toast(selected.size.toString() + " file(s) added to queue")
         }
@@ -343,34 +425,54 @@ class MainActivity : Activity() {
         if (deviceIp == null) { toast("Find the receiving device first"); return }
         if (busy) return
         val items = queue.toList()
-        queue.clear()
-        showPage("send")
         busy = true
         thread {
             var completed = 0
+            var failed = 0
             for (uri in items) {
+                val itemStartedAt = System.currentTimeMillis()
+                var transferredBytes = 0L
                 try {
                     sendOne(uri) { sent, total ->
+                        transferredBytes = sent
                         runOnUiThread {
+                            val elapsedMillis = System.currentTimeMillis() - itemStartedAt
+                            val speed = if (elapsedMillis >= 1_000L) {
+                                (sent.toDouble() * 1_000.0 / elapsedMillis).toLong()
+                            } else 0L
+                            val eta = if (total > sent && speed > 0L) {
+                                " · ETA ${formatDuration((total - sent) / speed)}"
+                            } else ""
                             if (::progressText.isInitialized) progressText.text =
                                 "Sending " + (completed + 1) + "/" + items.size + "  ·  " +
-                                sent / 1048576 + " MB" + if (total > 0) " / " + total / 1048576 + " MB" else ""
+                                formatSize(sent) + (if (total > 0) " / " + formatSize(total) else "") +
+                                (if (speed > 0L) " · " + formatSize(speed) + "/s" else "") + eta
                             if (::progressBar.isInitialized && total > 0) progressBar.progress =
-                                ((sent * 100L) / total).toInt().coerceIn(0, 100)
+                                ((sent.toDouble() * 100.0) / total).toInt().coerceIn(0, 100)
                         }
                     }
                     completed++
-                    history.add("SENT  ·  " + displayName(uri))
+                    queue.remove(uri)
+                    val elapsedSeconds = ((System.currentTimeMillis() - itemStartedAt) / 1000L).coerceAtLeast(1L)
+                    val averageSpeed = formatSize(transferredBytes / elapsedSeconds) + "/s"
+                    addHistory("COMPLETED  ·  ${displayName(uri)}  ·  ${formatSize(transferredBytes)}  ·  $averageSpeed  ·  $elapsedSeconds s  ·  $deviceIp  ·  ${java.text.DateFormat.getDateTimeInstance().format(java.util.Date())}")
                 } catch (e: Exception) {
-                    history.add("FAILED  ·  " + displayName(uri) + "  ·  " + (e.message ?: "Error"))
-                    break
+                    failed++
+                    addHistory("FAILED  ·  ${displayName(uri)}  ·  ${formatSize(transferredBytes)} sent  ·  ${e.message ?: "Transfer failed"}  ·  ${deviceIp ?: "unknown device"}  ·  ${java.text.DateFormat.getDateTimeInstance().format(java.util.Date())}")
+                }
+                persistState()
+                val elapsedSeconds = ((System.currentTimeMillis() - itemStartedAt) / 1000L).coerceAtLeast(1L)
+                runOnUiThread {
+                    if (::progressText.isInitialized) progressText.text =
+                        "Queue progress: $completed completed · $failed failed · ${items.size - completed - failed} waiting · ${elapsedSeconds}s"
                 }
             }
             runOnUiThread {
                 busy = false
-                if (::progressText.isInitialized) progressText.text = "Queue finished: " + completed + "/" + items.size + " files sent."
-                if (::progressBar.isInitialized && completed == items.size) progressBar.progress = 100
-                toast("Transfer queue finished")
+                if (::progressText.isInitialized) progressText.text =
+                    "Queue finished: $completed completed · $failed failed. Failed files remain queued."
+                if (::progressBar.isInitialized && failed == 0) progressBar.progress = 100
+                toast("Queue finished: $completed completed, $failed failed")
                 showPage("send")
             }
         }
@@ -421,7 +523,8 @@ class MainActivity : Activity() {
                       else @Suppress("DEPRECATION") (intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri)
             if (uri != null) {
                 pendingShare = uri
-                queue.add(uri)
+                if (!queue.contains(uri)) queue.add(uri)
+                persistState()
                 showPage("send")
                 toast("Shared file added to Orbit Queue")
             }
@@ -433,6 +536,68 @@ class MainActivity : Activity() {
             val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (cursor.moveToFirst() && column >= 0) cursor.getString(column) else null
         } ?: "shared_file"
+
+    private fun fileSize(uri: Uri): Long =
+        try {
+            contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+        } catch (_: Exception) {
+            -1L
+        }
+
+    private fun formatSize(size: Long): String {
+        if (size < 1024L) return "$size B"
+        val units = arrayOf("KB", "MB", "GB", "TB")
+        var value = size.toDouble()
+        var unit = -1
+        while (value >= 1024.0 && unit < units.lastIndex) {
+            value /= 1024.0
+            unit++
+        }
+        return String.format(java.util.Locale.getDefault(), "%.1f %s", value, units[unit])
+    }
+
+    private fun formatDuration(seconds: Long): String {
+        if (seconds < 60L) return "${seconds}s"
+        val minutes = seconds / 60L
+        val remainingSeconds = seconds % 60L
+        if (minutes < 60L) return "${minutes}m ${remainingSeconds}s"
+        return "${minutes / 60L}h ${minutes % 60L}m"
+    }
+
+    private fun addHistory(entry: String) {
+        history.add(0, entry)
+        while (history.size > 200) history.removeAt(history.lastIndex)
+    }
+
+    private fun restoreState() {
+        val savedQueue = stateStore.getString("queue", null)
+        if (savedQueue != null) try {
+            val values = JSONArray(savedQueue)
+            for (index in 0 until values.length()) {
+                Uri.parse(values.getString(index)).takeIf { !queue.contains(it) }?.let(queue::add)
+            }
+        } catch (_: org.json.JSONException) {
+            stateStore.edit().remove("queue").apply()
+        }
+        val savedHistory = stateStore.getString("history", null)
+        if (savedHistory != null) try {
+            val values = JSONArray(savedHistory)
+            for (index in 0 until values.length()) history.add(values.getString(index))
+        } catch (_: org.json.JSONException) {
+            stateStore.edit().remove("history").apply()
+        }
+    }
+
+    private fun persistState() {
+        val savedQueue = JSONArray()
+        queue.forEach { savedQueue.put(it.toString()) }
+        val savedHistory = JSONArray()
+        history.forEach { savedHistory.put(it) }
+        stateStore.edit()
+            .putString("queue", savedQueue.toString())
+            .putString("history", savedHistory.toString())
+            .apply()
+    }
 
     private fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -513,13 +678,12 @@ class MainActivity : Activity() {
             paint.strokeWidth = dp(2).toFloat()
             canvas.drawCircle(cx, cy, r * 0.36f, paint)
             paint.style = Paint.Style.FILL
-            paint.color = 0xFF2BC5F4.toInt()
-            canvas.drawCircle(cx + r * 0.64f, cy - r * 0.57f, dp(12).toFloat(), paint)
-            paint.color = 0xFF172536.toInt()
-            canvas.drawCircle(cx - r * 0.67f, cy + r * 0.52f, dp(10).toFloat(), paint)
-            paint.color = 0xFF2BC5F4.toInt()
-            paint.strokeWidth = dp(2).toFloat()
-            canvas.drawLine(cx, cy, cx + r * 0.64f, cy - r * 0.57f, paint)
+            if (deviceIp != null) {
+                paint.color = 0xFF2BC5F4.toInt()
+                canvas.drawCircle(cx + r * 0.64f, cy - r * 0.57f, dp(12).toFloat(), paint)
+                paint.strokeWidth = dp(2).toFloat()
+                canvas.drawLine(cx, cy, cx + r * 0.64f, cy - r * 0.57f, paint)
+            }
             paint.style = Paint.Style.FILL
             paint.color = 0xFFF0F7FF.toInt()
             paint.textAlign = Paint.Align.CENTER
@@ -527,7 +691,10 @@ class MainActivity : Activity() {
             canvas.drawText("DROP", cx, cy + dp(4), paint)
             paint.color = 0xFF6E8BA5.toInt()
             paint.textSize = dp(9).toFloat()
-            canvas.drawText("RADAR SCANNING", cx, height - dp(10).toFloat(), paint)
+            canvas.drawText(
+                if (deviceIp != null) "DEVICE FOUND" else if (ReceiverService.isActive) "RECEIVER ONLINE" else "READY TO SCAN",
+                cx, height - dp(10).toFloat(), paint
+            )
         }
     }
 }
