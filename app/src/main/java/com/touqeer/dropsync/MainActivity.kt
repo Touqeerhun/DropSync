@@ -25,6 +25,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.Socket
+import java.security.MessageDigest
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
@@ -383,9 +384,16 @@ class MainActivity : Activity() {
             socket.connect(java.net.InetSocketAddress(ip, 45455), 10000)
             socket.soTimeout = 30000
             val output = DataOutputStream(socket.getOutputStream())
-            output.writeUTF("DROPSYNC1")
+            if (size < 0L) throw IllegalStateException("This provider does not report file size; cannot verify transfer")
+            val hash = MessageDigest.getInstance("SHA-256")
+            contentResolver.openInputStream(uri)?.use { source ->
+                val hashBuffer = ByteArray(256 * 1024)
+                while (true) { val n = source.read(hashBuffer); if (n < 0) break; hash.update(hashBuffer, 0, n) }
+            } ?: throw IllegalStateException("Cannot read file for verification")
+            output.writeUTF("DROPSYNC2")
             output.writeUTF(name)
             output.writeLong(size)
+            output.write(hash.digest())
             var sent = 0L
             contentResolver.openInputStream(uri)?.use { input ->
                 val buffer = ByteArray(256 * 1024)
@@ -397,7 +405,7 @@ class MainActivity : Activity() {
                     update(sent, size)
                 }
             } ?: throw IllegalStateException("Cannot open selected file")
-            if (size >= 0L && sent != size) throw IllegalStateException("File read incomplete")
+            if (sent != size) throw IllegalStateException("File read incomplete")
             output.flush()
             socket.shutdownOutput()
             val input = DataInputStream(socket.getInputStream())
