@@ -140,6 +140,7 @@ internal object DeviceDirectory {
             .apply()
     }
 
+    @Synchronized
     private fun localKeyPair(): KeyPair {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         if (!keyStore.containsAlias(KEY_ALIAS)) {

@@ -230,7 +230,7 @@ class ReceiverService : Service() {
                 }
             } catch (e: Exception) {
                 incomingFileName?.let { name ->
-                    ReceiveHistory.add(this, ReceiveRecord(
+                    recordReceive(ReceiveRecord(
                         "", name, null, incomingFileSize, System.currentTimeMillis(),
                         incomingSender, true, e.message ?: "Incoming transfer failed"
                     ))
@@ -266,7 +266,7 @@ class ReceiverService : Service() {
         if (size < 0L) throw IllegalArgumentException("Invalid file size")
         val availableBytes = StatFs(Environment.getExternalStorageDirectory().path).availableBytes
         if (size > availableBytes) {
-            ReceiveHistory.add(this, ReceiveRecord(
+            recordReceive(ReceiveRecord(
                 "", name, null, size, System.currentTimeMillis(), senderName, true,
                 "Not enough free storage to receive this file"
             ))
@@ -288,7 +288,7 @@ class ReceiverService : Service() {
             val approved = IncomingApprovals.await(approvalId)
             getSystemService(NotificationManager::class.java).cancel(approvalNotificationId(approvalId))
             if (!approved) {
-                ReceiveHistory.add(this, ReceiveRecord(
+                recordReceive(ReceiveRecord(
                     "", name, null, size, System.currentTimeMillis(), senderName, true,
                     "Incoming transfer was declined or approval timed out"
                 ))
@@ -337,7 +337,7 @@ class ReceiverService : Service() {
         }
         if (!MessageDigest.isEqual(expectedHash, digest.digest())) {
             part.delete()
-            ReceiveHistory.add(this, ReceiveRecord(
+            recordReceive(ReceiveRecord(
                 "", name, null, size, System.currentTimeMillis(), senderName, true,
                 "SHA-256 verification failed"
             ))
@@ -347,7 +347,7 @@ class ReceiverService : Service() {
         val savedUri = publishVerifiedFile(part, name)
         part.delete()
         channel.send(response(true, size, "Saved to selected location"))
-        ReceiveHistory.add(this, ReceiveRecord(
+        recordReceive(ReceiveRecord(
             "", name, savedUri, size, System.currentTimeMillis(), senderName, false, "Received and verified"
         ))
         updateNotification("Received: $name")
@@ -359,6 +359,14 @@ class ReceiverService : Service() {
         directory.listFiles()
             ?.filter { it.isFile && it.name.endsWith(".part") && it.lastModified() < expiry }
             ?.forEach { it.delete() }
+    }
+
+    private fun recordReceive(record: ReceiveRecord) {
+        try {
+            ReceiveHistory.add(this, record)
+        } catch (e: java.io.IOException) {
+            updateNotification("File saved, but transfer history could not be written: ${e.message ?: "storage error"}")
+        }
     }
 
     private fun receiveClipboard(channel: SecureChannel, request: DataInputStream) {
