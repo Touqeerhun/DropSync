@@ -16,6 +16,7 @@ import android.provider.MediaStore
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.security.MessageDigest
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.ServerSocket
@@ -136,18 +137,21 @@ class ReceiverService : Service() {
                 socket.soTimeout = 0
                 val input = DataInputStream(socket.getInputStream())
                 val protocol = input.readUTF()
-                if (protocol != "DROPSYNC1") throw IllegalArgumentException("Unsupported sender version")
+                if (protocol != "DROPSYNC2") throw IllegalArgumentException("Update DropSync on both devices")
                 val rawName = input.readUTF().substringAfterLast('/').substringAfterLast('\\')
                 val name = rawName.replace(Regex("[^A-Za-z0-9._ -]"), "_")
                     .trim().take(180).ifBlank { "received_file" }
                 val size = input.readLong()
-                if (size < -1L) throw IllegalArgumentException("Invalid file size")
-                val savedUri = if (Build.VERSION.SDK_INT >= 29) {
+                if (size < 0L) throw IllegalArgumentException("Sender could not determine file size")
+                val expectedHash = ByteArray(32)
+                input.readFully(expectedHash)
+                if (Build.VERSION.SDK_INT >= 29) {
                     receiveToMediaStore(input, name, size)
                 } else {
                     receiveToLegacyDownloads(input, name, size)
-                    null
                 }
+                val actualHash = lastReceivedHash
+                if (!MessageDigest.isEqual(expectedHash, actualHash)) throw IllegalStateException("SHA-256 verification failed; file rejected")
                 val output = DataOutputStream(socket.getOutputStream())
                 output.writeBoolean(true)
                 output.writeUTF("Saved to Downloads/DropSync")
@@ -165,7 +169,7 @@ class ReceiverService : Service() {
         }
     }
 
-    private fun receiveToMediaStore(input: DataInputStream, name: String, size: Long): android.net.Uri {
+    private fun receiveToMediaStore(input: DataInputStream, name: String, size: Long) {
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, uniqueName(name))
             put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
@@ -180,7 +184,7 @@ class ReceiverService : Service() {
             } ?: throw IllegalStateException("Could not open destination file")
             val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
             contentResolver.update(uri, done, null, null)
-            return uri
+            lastReceivedHash = lastReceivedHash
         } catch (e: Exception) {
             contentResolver.delete(uri, null, null)
             throw e
@@ -196,10 +200,13 @@ class ReceiverService : Service() {
         file.outputStream().use { output -> copyExactlyOrEof(input, output, size, name) }
     }
 
-    private fun copyExactlyOrEof(input: DataInputStream, output: java.io.OutputStream, size: Long, name: String) {
+    @Volatile private var lastReceivedHash: ByteArray = ByteArray(0)
+
+    private fun copyExactlyOrEof(input: DataInputStream, output: java.io.OutputStream, size: Long, name: String): ByteArray {
         val buffer = ByteArray(256 * 1024)
         var total = 0L
         var lastNotice = 0L
+        val digest = MessageDigest.getInstance("SHA-256")
         while (size < 0L || total < size) {
             val wanted = if (size < 0L) buffer.size else minOf(buffer.size.toLong(), size - total).toInt()
             val count = input.read(buffer, 0, wanted)
@@ -208,6 +215,7 @@ class ReceiverService : Service() {
                 break
             }
             output.write(buffer, 0, count)
+            digest.update(buffer, 0, count)
             total += count
             if (total - lastNotice >= 4L * 1024L * 1024L) {
                 lastNotice = total
@@ -220,6 +228,9 @@ class ReceiverService : Service() {
             }
         }
         output.flush()
+        val result = digest.digest()
+        lastReceivedHash = result
+        return result
     }
 
     @Synchronized
