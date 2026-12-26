@@ -26,7 +26,9 @@ internal class HotspotManager(context: Context) {
                         configuration.ssid to configuration.passphrase
                     } else {
                         @Suppress("DEPRECATION")
-                        value.wifiConfiguration.SSID to value.wifiConfiguration.preSharedKey
+                        val configuration = value.wifiConfiguration
+                            ?: throw IllegalStateException("Android did not provide hotspot credentials")
+                        configuration.SSID to configuration.preSharedKey
                     }
                     onReady(ssid.orEmpty().trim('"'), password.orEmpty())
                 }

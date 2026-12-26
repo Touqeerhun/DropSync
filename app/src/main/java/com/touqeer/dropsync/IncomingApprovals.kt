@@ -21,11 +21,11 @@ internal object IncomingApprovals {
 
     private val pending = ConcurrentHashMap<String, Request>()
 
-    fun shouldPrompt(context: Context, senderId: String): Boolean {
+    fun shouldPrompt(context: Context, isTrustedSender: Boolean): Boolean {
         return when (context.getSharedPreferences("dropsync_settings", Context.MODE_PRIVATE)
             .getString("approval_policy", "always")) {
             "never" -> false
-            "trusted" -> !DeviceDirectory.isTrusted(context, senderId)
+            "trusted" -> !isTrustedSender
             else -> true
         }
     }

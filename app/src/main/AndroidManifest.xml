@@ -41,13 +41,9 @@
             android:exported="false"
             android:foregroundServiceType="dataSync"/>
         <provider
-            android:name="androidx.core.content.FileProvider"
+            android:name=".DropSyncFileProvider"
             android:authorities="${applicationId}.files"
             android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/dropsync_file_paths"/>
-        </provider>
+            android:grantUriPermissions="true"/>
     </application>
 </manifest>

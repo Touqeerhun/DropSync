@@ -451,7 +451,7 @@ class MainActivity : Activity() {
         val c = card()
         val query = EditText(this).apply {
             hint = "Search files or devices"
-            singleLine = true
+            isSingleLine = true
             setTextColor(0xFFF1F7FF.toInt())
             setHintTextColor(0xFF8298AF.toInt())
         }
@@ -939,8 +939,11 @@ class MainActivity : Activity() {
                         output.writeUTF(name)
                         output.writeLong(size)
                         output.write(fileHash)
-                        output.writeUTF(DeviceDirectory.localId(this@MainActivity))
+                        output.writeUTF(DeviceDirectory.localId())
                         output.writeUTF(DeviceDirectory.localName(this@MainActivity))
+                        val signature = DeviceDirectory.signFileRequest(name, size, fileHash)
+                        output.writeInt(signature.size)
+                        output.write(signature)
                     }
                     bytes.toByteArray()
                 })
@@ -1020,10 +1023,11 @@ class MainActivity : Activity() {
         val code = JSONObject()
             .put("type", "dropsync-pair")
             .put("version", 1)
-            .put("id", DeviceDirectory.localId(this))
+            .put("id", DeviceDirectory.localId())
             .put("name", DeviceDirectory.localName(this))
             .put("model", Build.MODEL.orEmpty())
             .put("address", address)
+            .put("publicKey", DeviceDirectory.localPublicKey())
             .put("pin", pin)
             .toString()
         try {
@@ -1064,9 +1068,11 @@ class MainActivity : Activity() {
             val name = code.getString("name").take(80)
             val model = code.optString("model", "Android").take(80)
             val address = code.getString("address")
+            val publicKey = code.getString("publicKey")
             val pin = code.getString("pin")
-            require(id.isNotBlank() && id != DeviceDirectory.localId(this)) { "Cannot pair this device with itself" }
+            require(id.isNotBlank() && id != DeviceDirectory.localId()) { "Cannot pair this device with itself" }
             require(isIpv4Address(address)) { "Pairing code contains an invalid local address" }
+            require(DeviceDirectory.isValidPublicKey(id, publicKey)) { "Pairing code contains an invalid identity" }
             require(pin.matches(Regex("[0-9]{6,12}"))) { "Pairing code contains an invalid PIN" }
             AlertDialog.Builder(this)
                 .setTitle("Trust $name?")
@@ -1075,7 +1081,10 @@ class MainActivity : Activity() {
                 .setPositiveButton("Pair & trust") { _, _ ->
                     try {
                         PairingPin.set(this, pin)
-                        DeviceDirectory.trust(this, TrustedDevice(id, name, model, address, System.currentTimeMillis()))
+                        DeviceDirectory.trust(
+                            this,
+                            TrustedDevice(id, name, model, address, publicKey, System.currentTimeMillis())
+                        )
                         deviceIp = address
                         nearbyDevices = (nearbyDevices + DiscoveredDevice(id, name, model, address))
                             .distinctBy { it.address }

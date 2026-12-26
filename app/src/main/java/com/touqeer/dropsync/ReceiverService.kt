@@ -171,7 +171,7 @@ class ReceiverService : Service() {
                         if (String(packet.data, 0, packet.length) == "DROPSYNC_DISCOVER") {
                             val reply = JSONObject()
                                 .put("type", "DROPSYNC_HERE")
-                                .put("id", DeviceDirectory.localId(this@ReceiverService))
+                                .put("id", DeviceDirectory.localId())
                                 .put("name", DeviceDirectory.localName(this@ReceiverService).take(60))
                                 .put("model", Build.MODEL.orEmpty().take(48))
                                 .toString()
@@ -245,12 +245,20 @@ class ReceiverService : Service() {
     }
 
     private fun receiveFile(channel: SecureChannel, request: DataInputStream, senderAddress: String) {
-        val name = request.readUTF().substringAfterLast('/').substringAfterLast('\\')
+        val rawName = request.readUTF().take(240)
+        val name = rawName.substringAfterLast('/').substringAfterLast('\\')
             .replace(Regex("[^A-Za-z0-9._ -]"), "_").trim().trimEnd('.').take(180).ifBlank { "received_file" }
         val size = request.readLong()
         val expectedHash = ByteArray(32).also(request::readFully)
         val senderId = if (request.available() > 0) request.readUTF() else ""
         val senderName = if (request.available() > 0) request.readUTF() else senderAddress
+        val identitySignature = if (request.available() > 0) {
+            val length = request.readInt()
+            if (length !in 1..256) throw SecurityException("Invalid sender identity signature")
+            ByteArray(length).also(request::readFully)
+        } else {
+            ByteArray(0)
+        }
         incomingFileName = name
         incomingFileSize = size
         incomingSender = senderName
@@ -265,7 +273,10 @@ class ReceiverService : Service() {
             channel.send(response(false, 0L, "Not enough free storage to receive this file"))
             return
         }
-        if (IncomingApprovals.shouldPrompt(this, senderId)) {
+        val trustedSender = DeviceDirectory.isVerifiedTrustedSender(
+            this, senderId, rawName, size, expectedHash, identitySignature
+        )
+        if (IncomingApprovals.shouldPrompt(this, trustedSender)) {
             val approvalId = UUID.randomUUID().toString()
             IncomingApprovals.begin(approvalId)
             notifyIncomingApproval(approvalId, name, size, senderName)
@@ -396,9 +407,7 @@ class ReceiverService : Service() {
             try {
                 FileInputStream(source).use { input -> temporaryFile.outputStream().use { input.copyTo(it, 256 * 1024) } }
                 if (!temporaryFile.renameTo(finalFile)) throw IllegalStateException("Could not finalize received file")
-                return androidx.core.content.FileProvider.getUriForFile(
-                    this, "$packageName.files", finalFile
-                )
+                return Uri.parse("content://$packageName.files/${Uri.encode(finalFile.name)}")
             } catch (e: Exception) {
                 temporaryFile.delete()
                 throw e
