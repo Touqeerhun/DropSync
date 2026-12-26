@@ -2,7 +2,12 @@ package com.touqeer.dropsync
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.BroadcastReceiver
+import android.content.ClipboardManager
+import android.content.ClipData
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -10,22 +15,36 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.text.InputType
+import android.content.pm.ApplicationInfo
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.Socket
 import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import org.json.JSONArray
 import kotlin.concurrent.thread
 
@@ -43,6 +62,30 @@ class MainActivity : Activity() {
     private var currentPage = "home"
     private var radarView: RadarView? = null
     @Volatile private var scanning = false
+    @Volatile private var pauseRequested = false
+    @Volatile private var activeSenderSocket: Socket? = null
+    private var thermalStatus = PowerManager.THERMAL_STATUS_NONE
+    private lateinit var thermalMonitor: ThermalMonitor
+    private lateinit var wifiDirectManager: WifiDirectManager
+    private var wifiPeers: List<android.net.wifi.p2p.WifiP2pDevice> = emptyList()
+    private var nearbyDevices: List<String> = emptyList()
+    @Volatile private var wifiDirectAddress: String? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var manualDiscovery = false
+    private val liveDiscovery = object : Runnable {
+        override fun run() {
+            if (currentPage == "home" && !scanning) discover(manual = false)
+            mainHandler.postDelayed(this, 15_000L)
+        }
+    }
+    private var clipboardReceiverRegistered = false
+    private val clipboardReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: Intent?) {
+            val text = ClipboardInbox.pendingText ?: return
+            ClipboardInbox.pendingText = null
+            runOnUiThread { approveClipboard(text) }
+        }
+    }
     private val queue = java.util.concurrent.CopyOnWriteArrayList<Uri>()
     private val history = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val stateStore by lazy { getSharedPreferences("dropsync_state", MODE_PRIVATE) }
@@ -50,12 +93,76 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         restoreState()
+        thermalMonitor = ThermalMonitor(this) { status ->
+            thermalStatus = status
+            runOnUiThread {
+                if (currentPage == "control") showPage("control")
+            }
+        }
+        wifiDirectManager = WifiDirectManager(
+            this,
+            onPeers = { peers ->
+                wifiPeers = peers
+                runOnUiThread { showWifiPeers() }
+            },
+            onConnection = { address ->
+                if (address != null) {
+                    wifiDirectAddress = address
+                    deviceIp = address
+                    nearbyDevices = (nearbyDevices + address).distinct()
+                } else {
+                    wifiDirectAddress = null
+                }
+                runOnUiThread {
+                    radarView?.invalidate()
+                    if (::status.isInitialized) status.text =
+                        if (address == null) "Wi-Fi Direct disconnected" else "Wi-Fi Direct connected: $address"
+                }
+            },
+            onError = { message -> runOnUiThread { toast(message) } }
+        )
         window.statusBarColor = 0xFF080D16.toInt()
         window.navigationBarColor = 0xFF080D16.toInt()
         window.decorView.systemUiVisibility = 0
         buildShell()
         handleShareIntent(intent)
         requestNotificationPermission()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        thermalMonitor.start()
+        mainHandler.removeCallbacks(liveDiscovery)
+        mainHandler.postDelayed(liveDiscovery, 1_000L)
+        if (!clipboardReceiverRegistered) {
+            val filter = IntentFilter(ClipboardInbox.ACTION)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(clipboardReceiver, filter, RECEIVER_NOT_EXPORTED)
+            else @Suppress("DEPRECATION") registerReceiver(clipboardReceiver, filter)
+            clipboardReceiverRegistered = true
+        }
+    }
+
+    override fun onStop() {
+        mainHandler.removeCallbacks(liveDiscovery)
+        thermalMonitor.close()
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ClipboardInbox.pendingText?.let { pending ->
+            ClipboardInbox.pendingText = null
+            approveClipboard(pending)
+        }
+    }
+
+    override fun onDestroy() {
+        wifiDirectManager.close()
+        if (clipboardReceiverRegistered) {
+            try { unregisterReceiver(clipboardReceiver) } catch (_: IllegalArgumentException) { }
+            clipboardReceiverRegistered = false
+        }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -149,7 +256,7 @@ class MainActivity : Activity() {
         radarView = RadarView(this)
         radarCard.addView(radarView, LinearLayout.LayoutParams(-1, dp(270)))
         radarCard.addView(text(
-            if (deviceIp == null) "NO DEVICE PAIRED" else "DEVICE FOUND  •  " + deviceIp,
+            if (nearbyDevices.isEmpty()) "NO DEVICE FOUND" else "${nearbyDevices.size} DEVICE(S) FOUND",
             11f, 0xFF4BCDF5.toInt(), true
         ).apply { gravity = Gravity.CENTER; setPadding(0, dp(5), 0, dp(4)) })
         body.addView(radarCard, topMargin(18))
@@ -191,9 +298,10 @@ class MainActivity : Activity() {
         body.addView(categories, topMargin(18))
         val clipboard = card()
         clipboard.addView(text("CLIPBOARD BEAM", 11f, 0xFF45C8F2.toInt(), true))
-        clipboard.addView(text("Clipboard sharing will be enabled after the encrypted pairing channel is implemented. Text and OTPs should not travel over the current unencrypted beta connection.", 12f, 0xFF9CB1C5.toInt(), false).apply {
+        clipboard.addView(text("Send text only after secure PIN pairing. The receiver must approve before its clipboard changes; clipboard content is not saved in transfer history.", 12f, 0xFF9CB1C5.toInt(), false).apply {
             setPadding(0, dp(8), 0, dp(12))
         })
+        clipboard.addView(actionButton("PREVIEW & SEND CLIPBOARD TEXT", false) { sendClipboard() })
         body.addView(clipboard, topMargin(12))
         val queueCard = card()
         val queueBytes = queue.sumOf { fileSize(it).coerceAtLeast(0L) }
@@ -226,7 +334,13 @@ class MainActivity : Activity() {
             }, topMargin(5))
         }
         queueCard.addView(actionButton("＋   ADD FILES TO QUEUE", false) { openMultiPicker("*/*") })
+        queueCard.addView(actionButton("SHARE INSTALLED APP (APK BUNDLE)", false) { showInstalledApps() }, topMargin(8))
         queueCard.addView(actionButton("BEAM QUEUE", true) { sendQueue() }, topMargin(9))
+        if (busy) queueCard.addView(actionButton("PAUSE CURRENT TRANSFER", false) {
+            pauseRequested = true
+            activeSenderSocket?.close()
+            progressText.text = "Pausing safely; received chunks can be resumed."
+        }, topMargin(8))
         body.addView(queueCard, topMargin(12))
         progressText = text("Ready when you are.", 12f, 0xFF91A8BE.toInt(), false)
         progressText.setPadding(dp(3), dp(15), dp(3), dp(5))
@@ -286,10 +400,23 @@ class MainActivity : Activity() {
         val info = card()
         info.addView(text("TRANSFER & PRIVACY", 11f, 0xFF45C8F2.toInt(), true))
         info.addView(text(
-            "Files are streamed directly over your local network and checked with SHA-256 before they become visible. The current DROPSYNC2 transport is not encrypted or authenticated; use only a trusted private network and do not send sensitive files.",
+            "Files use ephemeral ECDH, a shared pairing PIN, AES-GCM authenticated encryption, and SHA-256 verification. Use the same 6–12 digit PIN on both devices; a wrong PIN is rejected and repeated failures are temporarily rate-limited.",
             12f, 0xFF9CB1C5.toInt(), false
         ).apply { setPadding(0, dp(9), 0, 0) })
-        info.addView(text("QR/PIN pairing, Wi-Fi Direct, pause/resume, and clipboard transfer are not available in this build.",
+        info.addView(actionButton("SET / CHANGE PAIRING PIN", false) { setPairingPin() }, topMargin(10))
+        info.addView(text("Current device PIN: " + if (PairingPin.get(this).isEmpty()) "not set" else "configured (hidden)",
+            12f, 0xFF9CB1C5.toInt(), false).apply { setPadding(0, dp(8), 0, 0) })
+        info.addView(actionButton("DISCOVER WI-FI DIRECT DEVICES", false) { discoverWifiDirect() }, topMargin(12))
+        if (wifiPeers.isNotEmpty()) info.addView(text("${wifiPeers.size} Wi-Fi Direct peer(s) found. Tap one below to connect.", 12f, 0xFF9CB1C5.toInt(), false))
+        info.addView(text("Thermal status: ${ThermalMonitor.label(thermalStatus)}", 12f, 0xFF9CB1C5.toInt(), false)
+            .apply { setPadding(0, dp(10), 0, 0) })
+        val batteryLevel = batteryLevelPercent()
+        info.addView(text(
+            "Battery: ${batteryLevel?.let { "$it%" } ?: "unavailable"}" +
+                if (batteryLevel != null && batteryLevel < 15) " · Low battery may interrupt long transfers" else "",
+            12f, if (batteryLevel != null && batteryLevel < 15) 0xFFFFB45E.toInt() else 0xFF9CB1C5.toInt(), false
+        ).apply { setPadding(0, dp(8), 0, 0) })
+        info.addView(text("Resumable transfers retain authenticated chunks in app-private storage. Existing APKs can be selected above; installed apps are exported with their split APK parts bundled together.",
             12f, 0xFF9CB1C5.toInt(), false).apply { setPadding(0, dp(9), 0, 0) })
         body.addView(info, topMargin(12))
         refreshReceiverButton()
@@ -341,47 +468,71 @@ class MainActivity : Activity() {
     }
 
     private fun discover() {
+        discover(manual = true)
+    }
+
+    private fun discover(manual: Boolean) {
         if (busy || scanning) return
+        manualDiscovery = manual
         scanning = true
-        deviceIp = null
         radarView?.invalidate()
         if (::status.isInitialized) status.text = "Scanning nearby for DropSync..."
         thread {
-            var found: String? = null
+            val found = linkedSetOf<String>()
             var failure: String? = null
             try {
                 DatagramSocket().use { socket ->
                     socket.broadcast = true
-                    socket.soTimeout = 1200
+                    socket.soTimeout = 500
                     val message = "DROPSYNC_DISCOVER".toByteArray()
-                    for (attempt in 0 until 4) {
+                    for (attempt in 0 until 3) {
                         socket.send(DatagramPacket(message, message.size, InetAddress.getByName("255.255.255.255"), 45454))
-                        val buffer = ByteArray(256)
-                        val packet = DatagramPacket(buffer, buffer.size)
-                        try {
-                            socket.receive(packet)
-                            if (String(packet.data, 0, packet.length) == "DROPSYNC_HERE") {
-                                found = packet.address.hostAddress
+                        val until = System.currentTimeMillis() + 500L
+                        while (System.currentTimeMillis() < until) {
+                            socket.soTimeout = (until - System.currentTimeMillis()).toInt().coerceAtLeast(1)
+                            val buffer = ByteArray(256)
+                            val packet = DatagramPacket(buffer, buffer.size)
+                            try {
+                                socket.receive(packet)
+                                if (String(packet.data, 0, packet.length) == "DROPSYNC_HERE") {
+                                    packet.address.hostAddress?.let(found::add)
+                                }
+                            } catch (_: java.net.SocketTimeoutException) {
                                 break
                             }
-                        } catch (_: java.net.SocketTimeoutException) { }
+                        }
                     }
                 }
             } catch (e: Exception) {
                 failure = e.message ?: "network error"
             }
-            deviceIp = found
+            nearbyDevices = (found + listOfNotNull(wifiDirectAddress)).toList()
+            if (deviceIp !in nearbyDevices) deviceIp = nearbyDevices.firstOrNull()
             scanning = false
             runOnUiThread {
                 radarView?.invalidate()
                 if (::status.isInitialized) status.text = when {
-                    found != null -> "Receiver found on local network: $found"
+                    nearbyDevices.isNotEmpty() -> "${nearbyDevices.size} receiver(s) found: ${nearbyDevices.joinToString()}"
                     failure != null -> "Discovery failed: $failure"
                     else -> "No device found. Turn receiving ON on the other device and use the same Wi-Fi."
                 }
-                if (found != null) toast("DropSync device found")
+                if (manualDiscovery && nearbyDevices.isNotEmpty()) selectNearbyDevice()
             }
         }
+    }
+
+    private fun selectNearbyDevice() {
+        val devices = nearbyDevices
+        if (devices.isEmpty()) return
+        AlertDialog.Builder(this)
+            .setTitle("Nearby DropSync devices")
+            .setItems(devices.toTypedArray()) { _, index ->
+                deviceIp = devices[index]
+                radarView?.invalidate()
+                if (::status.isInitialized) status.text = "Selected receiver: $deviceIp"
+            }
+            .setNegativeButton("Keep current", null)
+            .show()
     }
 
     private fun openMultiPicker(mime: String) {
@@ -426,10 +577,13 @@ class MainActivity : Activity() {
         if (busy) return
         val items = queue.toList()
         busy = true
+        pauseRequested = false
+        showPage("send")
         thread {
             var completed = 0
             var failed = 0
             for (uri in items) {
+                if (pauseRequested) break
                 val itemStartedAt = System.currentTimeMillis()
                 var transferredBytes = 0L
                 try {
@@ -457,6 +611,11 @@ class MainActivity : Activity() {
                     val averageSpeed = formatSize(transferredBytes / elapsedSeconds) + "/s"
                     addHistory("COMPLETED  ·  ${displayName(uri)}  ·  ${formatSize(transferredBytes)}  ·  $averageSpeed  ·  $elapsedSeconds s  ·  $deviceIp  ·  ${java.text.DateFormat.getDateTimeInstance().format(java.util.Date())}")
                 } catch (e: Exception) {
+                    if (pauseRequested) {
+                        addHistory("PAUSED  ·  ${displayName(uri)}  ·  ${formatSize(transferredBytes)} acknowledged  ·  Resume from Beam Queue")
+                        persistState()
+                        break
+                    }
                     failed++
                     addHistory("FAILED  ·  ${displayName(uri)}  ·  ${formatSize(transferredBytes)} sent  ·  ${e.message ?: "Transfer failed"}  ·  ${deviceIp ?: "unknown device"}  ·  ${java.text.DateFormat.getDateTimeInstance().format(java.util.Date())}")
                 }
@@ -469,8 +628,10 @@ class MainActivity : Activity() {
             }
             runOnUiThread {
                 busy = false
+                pauseRequested = false
                 if (::progressText.isInitialized) progressText.text =
-                    "Queue finished: $completed completed · $failed failed. Failed files remain queued."
+                    if (queue.isNotEmpty()) "Paused or finished: $completed completed · $failed failed · ${queue.size} queued. Tap Beam Queue to resume."
+                    else "Queue finished: $completed completed · $failed failed."
                 if (::progressBar.isInitialized && failed == 0) progressBar.progress = 100
                 toast("Queue finished: $completed completed, $failed failed")
                 showPage("send")
@@ -481,39 +642,62 @@ class MainActivity : Activity() {
     private fun sendOne(uri: Uri, update: (Long, Long) -> Unit) {
         val ip = deviceIp ?: throw IllegalStateException("Receiver not found")
         val name = displayName(uri).take(240)
-        val size = contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
-        Socket().use { socket ->
-            socket.connect(java.net.InetSocketAddress(ip, 45455), 10000)
-            socket.soTimeout = 30000
-            val output = DataOutputStream(socket.getOutputStream())
-            if (size < 0L) throw IllegalStateException("This provider does not report file size; cannot verify transfer")
-            val hash = MessageDigest.getInstance("SHA-256")
-            contentResolver.openInputStream(uri)?.use { source ->
-                val hashBuffer = ByteArray(256 * 1024)
-                while (true) { val n = source.read(hashBuffer); if (n < 0) break; hash.update(hashBuffer, 0, n) }
-            } ?: throw IllegalStateException("Cannot read file for verification")
-            output.writeUTF("DROPSYNC2")
-            output.writeUTF(name)
-            output.writeLong(size)
-            output.write(hash.digest())
-            var sent = 0L
-            contentResolver.openInputStream(uri)?.use { input ->
-                val buffer = ByteArray(256 * 1024)
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    output.write(buffer, 0, count)
-                    sent += count
-                    update(sent, size)
-                }
-            } ?: throw IllegalStateException("Cannot open selected file")
-            if (sent != size) throw IllegalStateException("File read incomplete")
-            output.flush()
-            socket.shutdownOutput()
-            val input = DataInputStream(socket.getInputStream())
-            val ok = input.readBoolean()
-            val message = input.readUTF()
-            if (!ok) throw IllegalStateException(message)
+        val size = sourceSize(uri)
+        try {
+            Socket().use { socket ->
+                activeSenderSocket = socket
+                socket.connect(java.net.InetSocketAddress(ip, 45455), 10000)
+                socket.soTimeout = 120_000
+                val channel = SecureChannel.client(socket, PairingPin.get(this))
+                if (size < 0L) throw IllegalStateException("This provider does not report file size; cannot verify transfer")
+                val hash = MessageDigest.getInstance("SHA-256")
+                openSource(uri)?.use { source ->
+                    val hashBuffer = ByteArray(256 * 1024)
+                    while (true) { val n = source.read(hashBuffer); if (n < 0) break; hash.update(hashBuffer, 0, n) }
+                } ?: throw IllegalStateException("Cannot read file for verification")
+                val fileHash = hash.digest()
+                channel.send(ByteArrayOutputStream().use { bytes ->
+                    DataOutputStream(bytes).use { output ->
+                        output.writeUTF("FILE")
+                        output.writeUTF(name)
+                        output.writeLong(size)
+                        output.write(fileHash)
+                    }
+                    bytes.toByteArray()
+                })
+                val ready = readResponse(channel.receive())
+                if (!ready.ok) throw IllegalStateException(ready.message)
+                var sent = ready.offset
+                if (sent !in 0L..size) throw SecurityException("Receiver returned an invalid resume offset")
+                openSource(uri)?.use { input ->
+                    skipExactly(input, sent)
+                    val buffer = ByteArray(256 * 1024)
+                    while (sent < size) {
+                        if (pauseRequested) throw java.io.IOException("Transfer paused")
+                        ThermalMonitor.throttle(this)
+                        val count = input.read(buffer, 0, minOf(buffer.size.toLong(), size - sent).toInt())
+                        if (count < 0) throw IllegalStateException("File read incomplete")
+                        val chunkOffset = sent
+                        val frame = ByteArrayOutputStream(count + 12)
+                        DataOutputStream(frame).use { output ->
+                            output.writeLong(chunkOffset)
+                            output.writeInt(count)
+                            output.write(buffer, 0, count)
+                        }
+                        channel.send(frame.toByteArray())
+                        val ack = readResponse(channel.receive())
+                        if (!ack.ok || ack.offset != chunkOffset + count) {
+                            throw IllegalStateException(ack.message.ifBlank { "Receiver acknowledged an invalid chunk offset" })
+                        }
+                        sent += count
+                        update(sent, size)
+                    }
+                } ?: throw IllegalStateException("Cannot open selected file")
+                val result = readResponse(channel.receive())
+                if (!result.ok) throw IllegalStateException(result.message)
+            }
+        } finally {
+            activeSenderSocket = null
         }
     }
 
@@ -531,18 +715,279 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun setPairingPin() {
+        val field = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            hint = "6–12 digits; enter the same PIN on both devices"
+            setText(PairingPin.get(this@MainActivity))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Secure pairing PIN")
+            .setMessage("Both devices must use the same PIN. A new PIN is required before secure transfers can start.")
+            .setView(field)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                try {
+                    PairingPin.set(this, field.text.toString())
+                    toast("Pairing PIN saved on this device")
+                    showPage("control")
+                } catch (e: IllegalArgumentException) {
+                    toast(e.message ?: "Invalid PIN")
+                }
+            }
+            .show()
+    }
+
+    private fun sendClipboard() {
+        val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        if (text.isNullOrBlank()) {
+            toast("Clipboard is empty")
+            return
+        }
+        if (text.toByteArray(Charsets.UTF_8).size > 32_768) {
+            toast("Clipboard text is limited to 32 KiB")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Preview clipboard text")
+            .setMessage(text)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Send securely") { _, _ ->
+                thread {
+                    try {
+                        val ip = deviceIp ?: throw IllegalStateException("Find a receiver first")
+                        ClipboardTransfer.send(ip, PairingPin.get(this), text)
+                        runOnUiThread { toast("Encrypted clipboard sent; receiver approval is required") }
+                    } catch (e: Exception) {
+                        runOnUiThread { toast(e.message ?: "Clipboard transfer failed") }
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun sendClipboardLegacy() {
+        val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        if (text.isNullOrBlank()) {
+            toast("Clipboard is empty")
+            return
+        }
+        if (text.toByteArray(Charsets.UTF_8).size > 32_768) {
+            toast("Clipboard text is limited to 32 KiB")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Preview clipboard text")
+            .setMessage(text)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Send securely") { _, _ ->
+                thread {
+                    try {
+                        val ip = deviceIp ?: throw IllegalStateException("Find a receiver first")
+                        val channel = Socket().use { socket ->
+                            socket.connect(java.net.InetSocketAddress(ip, 45455), 10_000)
+                            socket.soTimeout = 30_000
+                            SecureChannel.client(socket, PairingPin.get(this))
+                        }
+                        val socket = Socket()
+                        socket.connect(java.net.InetSocketAddress(ip, 45455), 10_000)
+                        socket.soTimeout = 30_000
+                        socket.use { secureSocket ->
+                            val secure = SecureChannel.client(secureSocket, PairingPin.get(this))
+                            val encoded = text.toByteArray(Charsets.UTF_8)
+                            secure.send(ByteArrayOutputStream().use { bytes ->
+                                DataOutputStream(bytes).use { out ->
+                                    out.writeUTF("CLIPBOARD")
+                                    out.writeInt(encoded.size)
+                                    out.write(encoded)
+                                }
+                                bytes.toByteArray()
+                            })
+                            val reply = readResponse(secure.receive())
+                            if (!reply.ok) throw IllegalStateException(reply.message)
+                        }
+                        runOnUiThread { toast("Encrypted clipboard sent; receiver approval is required") }
+                    } catch (e: Exception) {
+                        runOnUiThread { toast(e.message ?: "Clipboard transfer failed") }
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun approveClipboard(text: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Clipboard text received")
+            .setMessage(text)
+            .setNegativeButton("Discard", null)
+            .setPositiveButton("Copy to clipboard") { _, _ ->
+                val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("DropSync received text", text))
+                toast("Copied to clipboard")
+            }
+            .show()
+    }
+
+    private fun discoverWifiDirect() {
+        val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
+            else Manifest.permission.ACCESS_FINE_LOCATION
+        if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(permission), 401)
+            return
+        }
+        wifiPeers = emptyList()
+        wifiDirectManager.discover()
+        toast("Searching for Wi-Fi Direct peers…")
+    }
+
+    private fun showWifiPeers() {
+        if (wifiPeers.isEmpty()) return
+        AlertDialog.Builder(this)
+            .setTitle("Wi-Fi Direct devices")
+            .setItems(wifiPeers.map { "${it.deviceName} · ${it.deviceAddress}" }.toTypedArray()) { _, index ->
+                wifiDirectManager.connect(wifiPeers[index])
+                if (::status.isInitialized) status.text = "Connecting to ${wifiPeers[index].deviceName}…"
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showInstalledApps() {
+        thread {
+            val apps = packageManager.getInstalledApplications(PackageManager.GET_META_DATA)
+                .filter { it.packageName != packageName && packageManager.getLaunchIntentForPackage(it.packageName) != null }
+                .sortedBy { packageManager.getApplicationLabel(it).toString().lowercase() }
+            runOnUiThread {
+                if (apps.isEmpty()) {
+                    toast("No launchable installed apps found")
+                    return@runOnUiThread
+                }
+                showInstalledAppChoices(apps)
+            }
+        }
+    }
+
+    private fun showInstalledAppChoices(apps: List<ApplicationInfo>) {
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), dp(8)) }
+        val scroll = ScrollView(this).apply { addView(list) }
+        lateinit var dialog: AlertDialog
+        apps.forEach { app ->
+            val packageInfo = try {
+                packageManager.getPackageInfo(app.packageName, 0)
+            } catch (_: PackageManager.NameNotFoundException) {
+                null
+            }
+            val apkSize = (listOfNotNull(app.sourceDir) + app.splitSourceDirs.orEmpty())
+                .sumOf { File(it).length() }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(10), dp(8), dp(10))
+                setOnClickListener {
+                    dialog.dismiss()
+                    exportInstalledApp(app)
+                }
+            }
+            row.addView(ImageView(this).apply { setImageDrawable(app.loadIcon(packageManager)) },
+                LinearLayout.LayoutParams(dp(44), dp(44)))
+            row.addView(text(
+                "${packageManager.getApplicationLabel(app)}\n${app.packageName} · v${packageInfo?.versionName ?: "unknown"} · ${formatSize(apkSize)}",
+                12f, 0xFFB4C6D8.toInt(), false
+            ).apply { setPadding(dp(12), 0, 0, 0) }, LinearLayout.LayoutParams(0, -2, 1f))
+            list.addView(row)
+            val divider = View(this).apply { setBackgroundColor(0xFF263B50.toInt()) }
+            list.addView(divider, LinearLayout.LayoutParams(-1, dp(1)))
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Select an installed app")
+            .setView(scroll)
+            .setNegativeButton("Cancel", null)
+            .create()
+        dialog.show()
+    }
+
+    private fun exportInstalledApp(app: ApplicationInfo) {
+        thread {
+            try {
+                val directory = File(cacheDir, "app_exports").apply {
+                    if (!exists() && !mkdirs()) throw IllegalStateException("Cannot create APK export folder")
+                }
+                val archive = File(directory, "${app.packageName}.zip")
+                ZipOutputStream(FileOutputStream(archive)).use { zip ->
+                    val sources = listOfNotNull(app.sourceDir) + app.splitSourceDirs.orEmpty()
+                    sources.forEachIndexed { index, source ->
+                        val entryName = if (index == 0) "base.apk" else "split_${index}.apk"
+                        zip.putNextEntry(ZipEntry(entryName))
+                        FileInputStream(source).use { it.copyTo(zip, 256 * 1024) }
+                        zip.closeEntry()
+                    }
+                }
+                val uri = Uri.fromFile(archive)
+                if (!queue.contains(uri)) queue.add(uri)
+                persistState()
+                runOnUiThread {
+                    showPage("send")
+                    toast("${packageManager.getApplicationLabel(app)} APK bundle added to queue")
+                }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Could not export app: ${e.message ?: "read failed"}") }
+            }
+        }
+    }
+
+    private data class TransferResponse(val ok: Boolean, val offset: Long, val message: String)
+
+    private fun readResponse(bytes: ByteArray): TransferResponse {
+        val input = DataInputStream(ByteArrayInputStream(bytes))
+        val response = TransferResponse(input.readBoolean(), input.readLong(), input.readUTF())
+        if (input.available() != 0) throw SecurityException("Malformed transfer response")
+        return response
+    }
+
+    private fun sourceSize(uri: Uri): Long {
+        if (uri.scheme == "file") return File(uri.path ?: return -1L).length()
+        return try {
+            contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+        } catch (_: Exception) {
+            -1L
+        }
+    }
+
+    private fun batteryLevelPercent(): Int? {
+        val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return null
+        val level = intent.getIntExtra("level", -1)
+        val scale = intent.getIntExtra("scale", -1)
+        return if (level >= 0 && scale > 0) level * 100 / scale else null
+    }
+
+    private fun openSource(uri: Uri): java.io.InputStream? =
+        if (uri.scheme == "file") uri.path?.let(::FileInputStream) else contentResolver.openInputStream(uri)
+
+    private fun skipExactly(input: java.io.InputStream, bytes: Long) {
+        var remaining = bytes
+        val buffer = ByteArray(32 * 1024)
+        while (remaining > 0L) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                if (count < 0) throw IllegalStateException("Source file ended before the resume offset")
+                remaining -= count
+            }
+        }
+    }
+
     private fun displayName(uri: Uri): String =
-        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+        if (uri.scheme == "file") File(uri.path ?: "").name else contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (cursor.moveToFirst() && column >= 0) cursor.getString(column) else null
         } ?: "shared_file"
 
     private fun fileSize(uri: Uri): Long =
-        try {
-            contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
-        } catch (_: Exception) {
-            -1L
-        }
+        sourceSize(uri)
 
     private fun formatSize(size: Long): String {
         if (size < 1024L) return "$size B"
@@ -618,6 +1063,10 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 401) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) discoverWifiDirect()
+            else toast("Nearby-device permission is required for Wi-Fi Direct discovery")
+        }
         if (requestCode == 301) {
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             if (startReceiverAfterPermission && granted) startReceiver()
@@ -684,6 +1133,16 @@ class MainActivity : Activity() {
                 paint.strokeWidth = dp(2).toFloat()
                 canvas.drawLine(cx, cy, cx + r * 0.64f, cy - r * 0.57f, paint)
             }
+            nearbyDevices.forEachIndexed { index, _ ->
+                val angle = (2.0 * Math.PI * index / nearbyDevices.size) - Math.PI / 2.0
+                paint.color = if (nearbyDevices[index] == deviceIp) 0xFF2BC5F4.toInt() else 0xFF91A8BE.toInt()
+                canvas.drawCircle(
+                    cx + (r * 0.76f * kotlin.math.cos(angle)).toFloat(),
+                    cy + (r * 0.76f * kotlin.math.sin(angle)).toFloat(),
+                    dp(6).toFloat(),
+                    paint
+                )
+            }
             paint.style = Paint.Style.FILL
             paint.color = 0xFFF0F7FF.toInt()
             paint.textAlign = Paint.Align.CENTER
@@ -692,7 +1151,8 @@ class MainActivity : Activity() {
             paint.color = 0xFF6E8BA5.toInt()
             paint.textSize = dp(9).toFloat()
             canvas.drawText(
-                if (deviceIp != null) "DEVICE FOUND" else if (ReceiverService.isActive) "RECEIVER ONLINE" else "READY TO SCAN",
+                if (nearbyDevices.isNotEmpty()) "LIVE DISCOVERY · ${nearbyDevices.size} FOUND"
+                else if (ReceiverService.isActive) "RECEIVER ONLINE" else "READY TO SCAN",
                 cx, height - dp(10).toFloat(), paint
             )
         }
