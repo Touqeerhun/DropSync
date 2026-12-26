@@ -4,13 +4,18 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -23,17 +28,26 @@ import java.net.Socket
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
-    private lateinit var status: TextView
-    private lateinit var progress: TextView
+    private lateinit var root: LinearLayout
+    private lateinit var body: LinearLayout
     private lateinit var receiverButton: Button
+    private lateinit var status: TextView
+    private lateinit var progressText: TextView
+    private lateinit var progressBar: ProgressBar
     private var deviceIp: String? = null
     private var pendingShare: Uri? = null
     @Volatile private var busy = false
     private var startReceiverAfterPermission = false
+    private var currentPage = "home"
+    private val queue = java.util.concurrent.CopyOnWriteArrayList<Uri>()
+    private val history = java.util.concurrent.CopyOnWriteArrayList<String>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        buildScreen()
+        window.statusBarColor = 0xFF080D16.toInt()
+        window.navigationBarColor = 0xFF080D16.toInt()
+        window.decorView.systemUiVisibility = 0
+        buildShell()
         handleShareIntent(intent)
         requestNotificationPermission()
     }
@@ -44,146 +58,221 @@ class MainActivity : Activity() {
         handleShareIntent(intent)
     }
 
-    private fun buildScreen() {
-        val root = LinearLayout(this).apply {
+    private fun buildShell() {
+        root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(24), dp(22), dp(30))
-            background = rounded(0xFF071426.toInt(), 0)
+            setBackgroundColor(0xFF080D16.toInt())
+            setPadding(dp(18), dp(12), dp(18), dp(10))
         }
-        val scroll = ScrollView(this).apply { isFillViewport = true; setBackgroundColor(0xFF071426.toInt()) }
-        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val mark = TextView(this).apply {
-            text = "⇄"; textSize = 27f; gravity = Gravity.CENTER
-            setTextColor(0xFF071426.toInt()); background = rounded(0xFF55E6D0.toInt(), 18)
+        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; orientation = LinearLayout.HORIZONTAL }
+        val brandDot = TextView(this).apply {
+            text = "●"; textSize = 16f; setTextColor(0xFF31C8F4.toInt())
         }
-        top.addView(mark, LinearLayout.LayoutParams(dp(52), dp(52)))
-        val brand = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0) }
-        brand.addView(label("DropSync", 24f, 0xFFF4FAFF.toInt(), true))
-        brand.addView(label("PRIVATE • DIRECT • WIRELESS", 10f, 0xFF8DA7BD.toInt(), true))
-        top.addView(brand, LinearLayout.LayoutParams(0, -2, 1f))
-        val version = TextView(this).apply {
-            text = "BETA"; textSize = 10f; setTextColor(0xFF071426.toInt())
-            setPadding(dp(11), dp(7), dp(11), dp(7)); background = rounded(0xFF55E6D0.toInt(), 20)
-        }
-        top.addView(version)
-        root.addView(top)
+        header.addView(brandDot)
+        val brand = text("DROPSYNC", 19f, 0xFFF1F7FF.toInt(), true)
+        brand.setPadding(dp(8), 0, 0, 0)
+        header.addView(brand, LinearLayout.LayoutParams(0, -2, 1f))
+        val live = text("APEX  •  BETA", 10f, 0xFF42C8F5.toInt(), true)
+        live.background = pill(0xFF102D43.toInt(), 22)
+        live.setPadding(dp(12), dp(8), dp(12), dp(8))
+        header.addView(live)
+        root.addView(header, LinearLayout.LayoutParams(-1, dp(44)))
 
-        val hero = LinearLayout(this).apply {
+        val ticker = text("●  LOCAL TRANSFER  ·  NO CLOUD UPLOAD", 10f, 0xFF9CB2C9.toInt(), true)
+        ticker.background = pill(0xFF111C2A.toInt(), 20, 0xFF26384D.toInt())
+        ticker.setPadding(dp(13), dp(10), dp(13), dp(10))
+        root.addView(ticker, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+        val scroll = ScrollView(this).apply { isFillViewport = true; overScrollMode = View.OVER_SCROLL_NEVER }
+        body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(12), 0, dp(20)) }
+        scroll.addView(body)
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        val dock = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = pill(0xFF111B29.toInt(), 28, 0xFF29394D.toInt())
+            setPadding(dp(5), dp(5), dp(5), dp(5))
+            elevation = dp(8).toFloat()
+        }
+        addDockItem(dock, "⌂", "Home", "home")
+        addDockItem(dock, "↗", "Send", "send")
+        addDockItem(dock, "◷", "History", "history")
+        addDockItem(dock, "☷", "Control", "control")
+        root.addView(dock, LinearLayout.LayoutParams(-1, dp(58)).apply {
+            leftMargin = dp(8); rightMargin = dp(8); bottomMargin = dp(2)
+        })
+        setContentView(root)
+        showPage("home")
+    }
+
+    private fun addDockItem(dock: LinearLayout, symbol: String, label: String, page: String) {
+        val item = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(21), dp(22), dp(21), dp(22))
-            background = android.graphics.drawable.GradientDrawable(
-                android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
-                intArrayOf(0xFF123B57.toInt(), 0xFF0D2942.toInt(), 0xFF123B3E.toInt())
-            ).apply { cornerRadius = dp(25).toFloat(); setStroke(dp(1), 0xFF286078.toInt()) }
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setOnClickListener { showPage(page) }
         }
-        hero.addView(label("YOUR FILES. YOUR DEVICES.", 11f, 0xFF72E8D8.toInt(), true))
-        val headline = label("Move it.\nKeep it yours.", 32f, 0xFFF4FAFF.toInt(), true)
-        headline.setPadding(0, dp(10), 0, dp(8))
-        hero.addView(headline)
-        hero.addView(label("Send files directly over your local Wi-Fi. No cloud, no upload queue.", 14f, 0xFFB4C9D9.toInt(), false))
-        root.addView(hero, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(24) })
+        val icon = text(symbol, 22f, 0xFFB6C9DB.toInt(), true)
+        icon.gravity = Gravity.CENTER
+        val caption = text(label, 9f, 0xFF8298AF.toInt(), true)
+        caption.gravity = Gravity.CENTER
+        item.addView(icon)
+        item.addView(caption)
+        dock.addView(item, LinearLayout.LayoutParams(0, -1, 1f))
+    }
 
-        val section = label("YOUR CONNECTION", 11f, 0xFF8DA7BD.toInt(), true)
-        section.setPadding(dp(2), dp(25), 0, dp(10))
-        root.addView(section)
-        val statusCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(17), dp(16), dp(17), dp(16))
-            background = rounded(0xFF10243A.toInt(), 20, 0xFF1C3850.toInt())
+    private fun showPage(page: String) {
+        currentPage = page
+        body.removeAllViews()
+        when (page) {
+            "home" -> homePage()
+            "send" -> sendPage()
+            "history" -> historyPage()
+            else -> controlPage()
         }
-        val statusHead = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val dot = TextView(this).apply { text = "●"; textSize = 12f; setTextColor(0xFF55E6D0.toInt()) }
-        statusHead.addView(dot)
-        val statusTitle = label("  Ready to connect", 15f, 0xFFF4FAFF.toInt(), true)
-        statusHead.addView(statusTitle)
-        statusCard.addView(statusHead)
-        status = label("Connect both devices to the same Wi-Fi network.", 13f, 0xFFA8BDCE.toInt(), false)
-        status.setPadding(0, dp(9), 0, 0)
-        statusCard.addView(status)
-        root.addView(statusCard)
+    }
 
-        val actionsTitle = label("QUICK ACTIONS", 11f, 0xFF8DA7BD.toInt(), true)
-        actionsTitle.setPadding(dp(2), dp(25), 0, dp(10))
-        root.addView(actionsTitle)
+    private fun homePage() {
+        body.addView(text("YOUR DEVICES, IN ORBIT", 11f, 0xFF7E9AB4.toInt(), true))
+        body.addView(text("Beam files. Keep control.", 27f, 0xFFF2F7FC.toInt(), true).apply {
+            setPadding(0, dp(7), 0, dp(4))
+        })
+        body.addView(text("Direct device-to-device transfer over your local network.", 13f, 0xFF91A8BE.toInt(), false))
+        val radarCard = card()
+        radarCard.addView(RadarView(this), LinearLayout.LayoutParams(-1, dp(270)))
+        radarCard.addView(text(
+            if (deviceIp == null) "NO DEVICE PAIRED" else "DEVICE FOUND  •  " + deviceIp,
+            11f, 0xFF4BCDF5.toInt(), true
+        ).apply { gravity = Gravity.CENTER; setPadding(0, dp(5), 0, dp(4)) })
+        body.addView(radarCard, topMargin(18))
 
+        val receiverCard = card()
+        receiverCard.addView(text("RECEIVER POWER CORE", 11f, 0xFF91A8BE.toInt(), true))
         receiverButton = Button(this).apply {
-            text = "◉   Turn on receiving"
-            isAllCaps = false; textSize = 15f; setTextColor(0xFF071426.toInt())
-            background = rippleBackground(0xFF55E6D0.toInt(), 0x6655FFFF, 17)
-            elevation = dp(3).toFloat()
-            setPadding(dp(12), dp(7), dp(12), dp(7))
+            isAllCaps = false
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             setOnClickListener { toggleReceiver() }
         }
-        root.addView(receiverButton, LinearLayout.LayoutParams(-1, dp(58)))
-        val find = Button(this).apply {
-            text = "⌕   Find my other device"
-            isAllCaps = false; textSize = 15f; setTextColor(0xFFEAF5FF.toInt())
-            background = rippleBackground(0xFF18334C.toInt(), 0x6680DFFF, 17, 0xFF2A4B64.toInt())
-            elevation = dp(2).toFloat()
-            setOnClickListener { discover() }
-        }
-        root.addView(find, LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(10) })
-        val choose = Button(this).apply {
-            text = "↑   Choose a file to send"
-            isAllCaps = false; textSize = 15f; setTextColor(0xFFEAF5FF.toInt())
-            background = rippleBackground(0xFF18334C.toInt(), 0x6680DFFF, 17, 0xFF2A4B64.toInt())
-            elevation = dp(2).toFloat()
-            setOnClickListener {
-                if (deviceIp == null) toast("Find the receiving device first")
-                else openFilePicker()
-            }
-        }
-        root.addView(choose, LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(10) })
+        receiverCard.addView(receiverButton, LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(12) })
+        status = text("Turn receiving on here, then find this device from your other phone.", 12f, 0xFF9CB1C5.toInt(), false)
+        status.setPadding(0, dp(10), 0, 0)
+        receiverCard.addView(status)
+        body.addView(receiverCard, topMargin(14))
+        refreshReceiverButton()
 
-        val transferTitle = label("TRANSFER ACTIVITY", 11f, 0xFF8DA7BD.toInt(), true)
-        transferTitle.setPadding(dp(2), dp(25), 0, dp(10))
-        root.addView(transferTitle)
-        val transferCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(17), dp(16), dp(17), dp(16))
-            background = rounded(0xFF10243A.toInt(), 20, 0xFF1C3850.toInt())
-        }
-        progress = label("No transfers yet — your next file is one tap away.", 13f, 0xFFA8BDCE.toInt(), false)
-        transferCard.addView(progress)
-        root.addView(transferCard)
-
-        val foot = label("TIP  •  Keep DropSync open on the receiving device. Screen-off reception depends on device battery settings.", 11f, 0xFF7892A8.toInt(), false)
-        foot.setPadding(dp(3), dp(20), dp(3), 0)
-        root.addView(foot)
-        scroll.addView(root)
-        setContentView(scroll)
+        val discover = actionButton("⌕   FIND NEARBY DEVICE", true) { discover() }
+        body.addView(discover, topMargin(12))
+        val send = actionButton("↑   CHOOSE FILES TO BEAM", false) { showPage("send") }
+        body.addView(send, topMargin(9))
+        body.addView(text("PRIVATE BY DESIGN  •  TRANSFERS STAY ON YOUR NETWORK", 9f, 0xFF607A93.toInt(), true).apply {
+            gravity = Gravity.CENTER; setPadding(0, dp(22), 0, dp(8))
+        }, topMargin(10))
     }
 
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
-    private fun rippleBackground(base: Int, ripple: Int, radius: Int, stroke: Int? = null): android.graphics.drawable.Drawable {
-        val content = rounded(base, radius, stroke)
-        val mask = rounded(0xFFFFFFFF.toInt(), radius)
-        return android.graphics.drawable.RippleDrawable(
-            android.content.res.ColorStateList.valueOf(ripple), content, mask
-        )
+    private fun sendPage() {
+        body.addView(text("QUICK-DROP", 11f, 0xFF45C8F2.toInt(), true))
+        body.addView(text("Choose what to beam", 27f, 0xFFF2F7FC.toInt(), true).apply { setPadding(0, dp(7), 0, dp(6)) })
+        body.addView(text("Select one or many files. They will be sent one by one.", 13f, 0xFF91A8BE.toInt(), false))
+        val categories = card()
+        categories.addView(text("FILE CATEGORIES", 10f, 0xFF819BB3.toInt(), true))
+        addCategory(categories, "▧   Photos & Videos", "image/*")
+        addCategory(categories, "▤   Documents & Other Files", "*/*")
+        addCategory(categories, "◇   APK installer files", "application/vnd.android.package-archive")
+        body.addView(categories, topMargin(18))
+        val clipboard = card()
+        clipboard.addView(text("CLIPBOARD BEAM", 11f, 0xFF45C8F2.toInt(), true))
+        clipboard.addView(text("Clipboard sharing will be enabled after the encrypted pairing channel is implemented. Text and OTPs should not travel over the current unencrypted beta connection.", 12f, 0xFF9CB1C5.toInt(), false).apply {
+            setPadding(0, dp(8), 0, dp(12))
+        })
+        body.addView(clipboard, topMargin(12))
+        val queueCard = card()
+        queueCard.addView(text("ORBIT QUEUE  ·  " + queue.size + " FILES", 11f, 0xFF45C8F2.toInt(), true))
+        queueCard.addView(text(if (queue.isEmpty()) "Your selected files will appear here." else queue.joinToString("\n") { displayName(it) }, 12f, 0xFFB4C6D8.toInt(), false).apply {
+            setPadding(0, dp(9), 0, dp(10))
+        })
+        queueCard.addView(actionButton("＋   ADD FILES TO QUEUE", false) { openMultiPicker("*/*") })
+        queueCard.addView(actionButton("BEAM QUEUE", true) { sendQueue() }, topMargin(9))
+        body.addView(queueCard, topMargin(12))
+        progressText = text("Ready when you are.", 12f, 0xFF91A8BE.toInt(), false)
+        progressText.setPadding(dp(3), dp(15), dp(3), dp(5))
+        body.addView(progressText)
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        progressBar.max = 100
+        progressBar.progress = 0
+        body.addView(progressBar, LinearLayout.LayoutParams(-1, dp(5)))
     }
 
-    override fun onResume() {
-        super.onResume()
+    private fun addCategory(parent: LinearLayout, title: String, mime: String) {
+        parent.addView(actionButton(title + "   ＋", false) { openMultiPicker(mime) }, topMargin(9))
+    }
+
+    private fun historyPage() {
+        body.addView(text("FLIGHT LOG", 11f, 0xFF45C8F2.toInt(), true))
+        body.addView(text("Transfer history", 27f, 0xFFF2F7FC.toInt(), true).apply { setPadding(0, dp(7), 0, dp(12)) })
+        val c = card()
+        c.addView(text(if (history.isEmpty()) "No completed transfers yet." else history.joinToString("\n\n"), 13f, 0xFFB4C6D8.toInt(), false))
+        body.addView(c)
+    }
+
+    private fun controlPage() {
+        body.addView(text("CONTROL CENTER", 11f, 0xFF45C8F2.toInt(), true))
+        body.addView(text("Your transfer controls", 27f, 0xFFF2F7FC.toInt(), true).apply { setPadding(0, dp(7), 0, dp(12)) })
+        val c = card()
+        c.addView(text("RECEIVER", 11f, 0xFF45C8F2.toInt(), true))
+        receiverButton = Button(this).apply {
+            isAllCaps = false; textSize = 15f; setOnClickListener { toggleReceiver() }
+        }
+        c.addView(receiverButton, LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(10) })
+        status = text("Receiver status", 12f, 0xFF9CB1C5.toInt(), false)
+        c.addView(status, topMargin(8))
+        c.addView(text("Keep DropSync open and allow unrestricted battery use on the receiving device for more reliable screen-off reception.", 12f, 0xFF9CB1C5.toInt(), false).apply {
+            setPadding(0, dp(12), 0, 0)
+        })
+        body.addView(c)
         refreshReceiverButton()
     }
+
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(16), dp(16), dp(16))
+        background = pill(0xFF111E2D.toInt(), 22, 0xFF263B50.toInt())
+    }
+
+    private fun actionButton(caption: String, primary: Boolean, click: () -> Unit): Button =
+        Button(this).apply {
+            text = caption
+            isAllCaps = false
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(if (primary) 0xFF06121D.toInt() else 0xFFE8F4FF.toInt())
+            background = ripple(
+                if (primary) 0xFF35C7F3.toInt() else 0xFF1A3046.toInt(),
+                0x6677E5FF, 17,
+                if (primary) null else 0xFF2B4A63.toInt()
+            )
+            elevation = dp(2).toFloat()
+            setOnClickListener { click() }
+        }
 
     private fun refreshReceiverButton() {
         if (!::receiverButton.isInitialized) return
         val active = ReceiverService.isActive
-        receiverButton.text = if (active) "■   Turn receiving OFF" else "◉   Turn on receiving"
-        receiverButton.setTextColor(if (active) 0xFFFFFFFF.toInt() else 0xFF071426.toInt())
-        receiverButton.background = if (active) {
-            rippleBackground(0xFFB64252.toInt(), 0x66FFFFFF, 17)
-        } else {
-            rippleBackground(0xFF55E6D0.toInt(), 0x6655FFFF, 17)
-        }
+        receiverButton.text = if (active) "■   TURN RECEIVING OFF" else "◉   TURN RECEIVING ON"
+        receiverButton.setTextColor(if (active) 0xFFFFFFFF.toInt() else 0xFF06121D.toInt())
+        receiverButton.background = ripple(
+            if (active) 0xFFB84355.toInt() else 0xFF35C7F3.toInt(),
+            0x66FFFFFF, 18
+        )
     }
 
     private fun toggleReceiver() {
         if (ReceiverService.isActive) {
             stopService(Intent(this, ReceiverService::class.java))
             deviceIp = null
-            status.text = "Receiving is OFF. Background receiver stopped."
+            if (::status.isInitialized) status.text = "Receiving is OFF. Background receiver stopped."
             toast("Receiving stopped")
         } else {
             startReceiverWithPermissionCheck()
@@ -191,18 +280,151 @@ class MainActivity : Activity() {
         refreshReceiverButton()
     }
 
-    private fun rounded(color: Int, radius: Int, stroke: Int? = null): android.graphics.drawable.GradientDrawable =
-        android.graphics.drawable.GradientDrawable().apply {
-            setColor(color); cornerRadius = dp(radius).toFloat()
-            if (stroke != null) setStroke(dp(1), stroke)
+    private fun discover() {
+        if (busy) return
+        if (::status.isInitialized) status.text = "Scanning nearby for DropSync..."
+        thread {
+            var found: String? = null
+            try {
+                DatagramSocket().use { socket ->
+                    socket.broadcast = true
+                    socket.soTimeout = 1200
+                    val message = "DROPSYNC_DISCOVER".toByteArray()
+                    for (attempt in 0 until 4) {
+                        socket.send(DatagramPacket(message, message.size, InetAddress.getByName("255.255.255.255"), 45454))
+                        val buffer = ByteArray(256)
+                        val packet = DatagramPacket(buffer, buffer.size)
+                        try {
+                            socket.receive(packet)
+                            if (String(packet.data, 0, packet.length) == "DROPSYNC_HERE") {
+                                found = packet.address.hostAddress
+                                break
+                            }
+                        } catch (_: java.net.SocketTimeoutException) { }
+                    }
+                }
+            } catch (_: Exception) { }
+            deviceIp = found
+            runOnUiThread {
+                if (::status.isInitialized) status.text = if (found != null) "Connected on local network: " + found else "No device found. Turn receiving ON on the other device and use the same Wi-Fi."
+                if (found != null) toast("DropSync device found")
+            }
         }
+    }
 
-    private fun label(value: String, size: Float, color: Int, bold: Boolean): TextView =
-        TextView(this).apply {
-            text = value; textSize = size; setTextColor(color)
-            if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
-            includeFontPadding = true
+    private fun openMultiPicker(mime: String) {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            type = mime
+            addCategory(Intent.CATEGORY_OPENABLE)
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
+        startActivityForResult(i, 101)
+    }
+
+    @Deprecated("Deprecated by Android")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 101 && resultCode == RESULT_OK && data != null) {
+            val selected = ArrayList<Uri>()
+            data.clipData?.let { clip ->
+                for (i in 0 until clip.itemCount) selected.add(clip.getItemAt(i).uri)
+            }
+            if (selected.isEmpty()) data.data?.let { selected.add(it) }
+            queue.addAll(selected)
+            showPage("send")
+            toast(selected.size.toString() + " file(s) added to queue")
+        }
+    }
+
+    private fun sendQueue() {
+        if (queue.isEmpty()) { toast("Add files to the queue first"); return }
+        if (deviceIp == null) { toast("Find the receiving device first"); return }
+        if (busy) return
+        val items = queue.toList()
+        queue.clear()
+        showPage("send")
+        busy = true
+        thread {
+            var completed = 0
+            for (uri in items) {
+                try {
+                    sendOne(uri) { sent, total ->
+                        runOnUiThread {
+                            if (::progressText.isInitialized) progressText.text =
+                                "Sending " + (completed + 1) + "/" + items.size + "  ·  " +
+                                sent / 1048576 + " MB" + if (total > 0) " / " + total / 1048576 + " MB" else ""
+                            if (::progressBar.isInitialized && total > 0) progressBar.progress =
+                                ((sent * 100L) / total).toInt().coerceIn(0, 100)
+                        }
+                    }
+                    completed++
+                    history.add("SENT  ·  " + displayName(uri))
+                } catch (e: Exception) {
+                    history.add("FAILED  ·  " + displayName(uri) + "  ·  " + (e.message ?: "Error"))
+                    break
+                }
+            }
+            runOnUiThread {
+                busy = false
+                if (::progressText.isInitialized) progressText.text = "Queue finished: " + completed + "/" + items.size + " files sent."
+                if (::progressBar.isInitialized && completed == items.size) progressBar.progress = 100
+                toast("Transfer queue finished")
+                showPage("send")
+            }
+        }
+    }
+
+    private fun sendOne(uri: Uri, update: (Long, Long) -> Unit) {
+        val ip = deviceIp ?: throw IllegalStateException("Receiver not found")
+        val name = displayName(uri).take(240)
+        val size = contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+        Socket().use { socket ->
+            socket.connect(java.net.InetSocketAddress(ip, 45455), 10000)
+            socket.soTimeout = 30000
+            val output = DataOutputStream(socket.getOutputStream())
+            output.writeUTF("DROPSYNC1")
+            output.writeUTF(name)
+            output.writeLong(size)
+            var sent = 0L
+            contentResolver.openInputStream(uri)?.use { input ->
+                val buffer = ByteArray(256 * 1024)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    output.write(buffer, 0, count)
+                    sent += count
+                    update(sent, size)
+                }
+            } ?: throw IllegalStateException("Cannot open selected file")
+            if (size >= 0L && sent != size) throw IllegalStateException("File read incomplete")
+            output.flush()
+            socket.shutdownOutput()
+            val input = DataInputStream(socket.getInputStream())
+            val ok = input.readBoolean()
+            val message = input.readUTF()
+            if (!ok) throw IllegalStateException(message)
+        }
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND) {
+            val uri = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                      else @Suppress("DEPRECATION") (intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri)
+            if (uri != null) {
+                pendingShare = uri
+                queue.add(uri)
+                showPage("send")
+                toast("Shared file added to Orbit Queue")
+            }
+        }
+    }
+
+    private fun displayName(uri: Uri): String =
+        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (cursor.moveToFirst() && column >= 0) cursor.getString(column) else null
+        } ?: "shared_file"
 
     private fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -226,152 +448,78 @@ class MainActivity : Activity() {
         if (requestCode == 301) {
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             if (startReceiverAfterPermission && granted) startReceiver()
-            else if (!granted) status.text = "Storage permission is needed on Android 8–9 to save received files."
+            else if (!granted && ::status.isInitialized) status.text = "Storage permission is needed on Android 8–9."
             startReceiverAfterPermission = false
         }
     }
 
     private fun startReceiver() {
         try {
-            val serviceIntent = Intent(this, ReceiverService::class.java)
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(serviceIntent) else startService(serviceIntent)
-            status.text = "This device is ready to receive. Keep Wi-Fi on."
+            val i = Intent(this, ReceiverService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+            if (::status.isInitialized) status.text = "Receiver starting. This device will appear to nearby DropSync devices."
             refreshReceiverButton()
         } catch (e: Exception) {
-            status.text = "Could not start receiver: ${e.message}"
+            if (::status.isInitialized) status.text = "Could not start receiver: " + (e.message ?: "unknown error")
         }
     }
 
-    private fun handleShareIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND) {
-            val uri = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                      else @Suppress("DEPRECATION") (intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri)
-            if (uri != null) {
-                pendingShare = uri
-                status.text = "File received from Share menu. Find the receiving device to send it."
-            }
+    private fun text(value: String, size: Float, color: Int, bold: Boolean): TextView =
+        TextView(this).apply {
+            text = value; textSize = size; setTextColor(color)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+            includeFontPadding = true
         }
-    }
 
-    private fun openFilePicker() {
-        val shared = pendingShare
-        if (shared != null) {
-            pendingShare = null
-            sendFile(shared)
-        } else {
-            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                type = "*/*"
-                addCategory(Intent.CATEGORY_OPENABLE)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }, 100)
+    private fun pill(color: Int, radius: Int, stroke: Int? = null): android.graphics.drawable.GradientDrawable =
+        android.graphics.drawable.GradientDrawable().apply {
+            setColor(color); cornerRadius = dp(radius).toFloat()
+            if (stroke != null) setStroke(dp(1), stroke)
         }
-    }
 
-    private fun discover() {
-        if (busy) return
-        status.text = "Searching for a DropSync receiver..."
-        thread {
-            var found: String? = null
-            try {
-                DatagramSocket().use { socket ->
-                    socket.broadcast = true
-                    socket.soTimeout = 1200
-                    val message = "DROPSYNC_DISCOVER".toByteArray()
-                    for (attempt in 0 until 3) {
-                        try {
-                            socket.send(DatagramPacket(message, message.size, InetAddress.getByName("255.255.255.255"), 45454))
-                            val buffer = ByteArray(256)
-                            val packet = DatagramPacket(buffer, buffer.size)
-                            socket.receive(packet)
-                            if (String(packet.data, 0, packet.length) == "DROPSYNC_HERE") {
-                                found = packet.address.hostAddress
-                                break
-                            }
-                        } catch (_: java.net.SocketTimeoutException) {
-                            // Try discovery again.
-                        }
-                    }
-                }
-            } catch (_: Exception) { }
-            deviceIp = found
-            runOnUiThread {
-                if (found != null) {
-                    status.text = "Receiver found: $found"
-                    if (pendingShare != null) openFilePicker()
-                } else {
-                    status.text = "No receiver found. Start receiving on the other device and check same Wi-Fi."
-                }
-            }
-        }
-    }
+    private fun ripple(base: Int, color: Int, radius: Int, stroke: Int? = null): android.graphics.drawable.Drawable =
+        android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(color), pill(base, radius, stroke), pill(0xFFFFFFFF.toInt(), radius)
+        )
 
-    @Deprecated("Deprecated by Android")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 100 && resultCode == RESULT_OK) data?.data?.let { sendFile(it) }
-    }
+    private fun topMargin(value: Int): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(-1, -2).apply { topMargin = value }
 
-    private fun displayName(uri: Uri): String {
-        return contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (cursor.moveToFirst() && column >= 0) cursor.getString(column) else null
-        } ?: "shared_file"
-    }
-
-    private fun sendFile(uri: Uri) {
-        val ip = deviceIp ?: run { toast("Find a receiver first"); return }
-        if (busy) return
-        busy = true
-        val name = displayName(uri).take(240)
-        status.text = "Sending: $name"
-        progress.text = "Connecting..."
-        thread {
-            try {
-                val size = contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
-                Socket().use { socket ->
-                    socket.connect(java.net.InetSocketAddress(ip, 45455), 10000)
-                    socket.soTimeout = 30000
-                    val output = DataOutputStream(socket.getOutputStream())
-                    output.writeUTF("DROPSYNC1")
-                    output.writeUTF(name)
-                    output.writeLong(size)
-                    var sent = 0L
-                    contentResolver.openInputStream(uri)?.use { input ->
-                        val buffer = ByteArray(256 * 1024)
-                        while (true) {
-                            val count = input.read(buffer)
-                            if (count < 0) break
-                            output.write(buffer, 0, count)
-                            sent += count
-                            val current = sent
-                            runOnUiThread {
-                                progress.text = if (size > 0) "Sent ${current / 1048576} MB of ${size / 1048576} MB"
-                                                else "Sent ${current / 1048576} MB"
-                            }
-                        }
-                    } ?: throw IllegalStateException("Cannot open selected file")
-                    if (size >= 0L && sent != size) throw IllegalStateException("File changed or could not be read completely")
-                    output.flush()
-                    socket.shutdownOutput()
-                    val input = DataInputStream(socket.getInputStream())
-                    val ok = input.readBoolean()
-                    val message = input.readUTF()
-                    if (!ok) throw IllegalStateException(message)
-                }
-                runOnUiThread {
-                    status.text = "Transfer complete: $name"
-                    progress.text = "File sent successfully"
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    status.text = "Transfer failed: ${e.message ?: "Unknown error"}"
-                    progress.text = "Please keep both devices on the same Wi-Fi"
-                }
-            } finally {
-                busy = false
-            }
-        }
-    }
-
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+
+    private inner class RadarView(context: android.content.Context) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val r = minOf(width, height) * 0.39f
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = dp(1).toFloat()
+            paint.color = 0xFF263A50.toInt()
+            canvas.drawCircle(cx, cy, r, paint)
+            paint.color = 0xFF1B526C.toInt()
+            canvas.drawCircle(cx, cy, r * 0.67f, paint)
+            paint.color = 0xFF2BC5F4.toInt()
+            paint.strokeWidth = dp(2).toFloat()
+            canvas.drawCircle(cx, cy, r * 0.36f, paint)
+            paint.style = Paint.Style.FILL
+            paint.color = 0xFF2BC5F4.toInt()
+            canvas.drawCircle(cx + r * 0.64f, cy - r * 0.57f, dp(12).toFloat(), paint)
+            paint.color = 0xFF172536.toInt()
+            canvas.drawCircle(cx - r * 0.67f, cy + r * 0.52f, dp(10).toFloat(), paint)
+            paint.color = 0xFF2BC5F4.toInt()
+            paint.strokeWidth = dp(2).toFloat()
+            canvas.drawLine(cx, cy, cx + r * 0.64f, cy - r * 0.57f, paint)
+            paint.style = Paint.Style.FILL
+            paint.color = 0xFFF0F7FF.toInt()
+            paint.textAlign = Paint.Align.CENTER
+            paint.textSize = dp(12).toFloat()
+            canvas.drawText("DROP", cx, cy + dp(4), paint)
+            paint.color = 0xFF6E8BA5.toInt()
+            paint.textSize = dp(9).toFloat()
+            canvas.drawText("RADAR SCANNING", cx, height - dp(10).toFloat(), paint)
+        }
+    }
 }
