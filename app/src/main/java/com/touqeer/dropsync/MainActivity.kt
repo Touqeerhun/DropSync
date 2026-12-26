@@ -29,6 +29,7 @@ class MainActivity : Activity() {
     private var deviceIp: String? = null
     private var pendingShare: Uri? = null
     @Volatile private var busy = false
+    private var startReceiverAfterPermission = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,7 +80,7 @@ class MainActivity : Activity() {
         }
         receiverButton = Button(this).apply {
             text = "Start receiving on this device"
-            setOnClickListener { startReceiver() }
+            setOnClickListener { startReceiverWithPermissionCheck() }
         }
         val find = Button(this).apply {
             text = "Find receiving device"
@@ -88,11 +89,8 @@ class MainActivity : Activity() {
         val choose = Button(this).apply {
             text = "Choose file and send"
             setOnClickListener {
-                if (deviceIp == null) {
-                    toast("Find the receiving device first")
-                } else {
-                    openFilePicker()
-                }
+                if (deviceIp == null) toast("Find the receiving device first")
+                else openFilePicker()
             }
         }
         panel.addView(status)
@@ -112,6 +110,26 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 300)
+        }
+    }
+
+    private fun startReceiverWithPermissionCheck() {
+        if (Build.VERSION.SDK_INT <= 28 &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            startReceiverAfterPermission = true
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 301)
+            return
+        }
+        startReceiver()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 301) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (startReceiverAfterPermission && granted) startReceiver()
+            else if (!granted) status.text = "Storage permission is needed on Android 8–9 to save received files."
+            startReceiverAfterPermission = false
         }
     }
 
@@ -146,6 +164,7 @@ class MainActivity : Activity() {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 type = "*/*"
                 addCategory(Intent.CATEGORY_OPENABLE)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }, 100)
         }
     }
@@ -160,19 +179,18 @@ class MainActivity : Activity() {
                     socket.broadcast = true
                     socket.soTimeout = 1200
                     val message = "DROPSYNC_DISCOVER".toByteArray()
-                    val targets = listOf("255.255.255.255")
-                    repeat(3) {
-                        for (target in targets) {
-                            try {
-                                socket.send(DatagramPacket(message, message.size, InetAddress.getByName(target), 45454))
-                                val buffer = ByteArray(256)
-                                val packet = DatagramPacket(buffer, buffer.size)
-                                socket.receive(packet)
-                                if (String(packet.data, 0, packet.length) == "DROPSYNC_HERE") {
-                                    found = packet.address.hostAddress
-                                    return@repeat
-                                }
-                            } catch (_: Exception) { }
+                    for (attempt in 0 until 3) {
+                        try {
+                            socket.send(DatagramPacket(message, message.size, InetAddress.getByName("255.255.255.255"), 45454))
+                            val buffer = ByteArray(256)
+                            val packet = DatagramPacket(buffer, buffer.size)
+                            socket.receive(packet)
+                            if (String(packet.data, 0, packet.length) == "DROPSYNC_HERE") {
+                                found = packet.address.hostAddress
+                                break
+                            }
+                        } catch (_: java.net.SocketTimeoutException) {
+                            // Try discovery again.
                         }
                     }
                 }
@@ -183,7 +201,7 @@ class MainActivity : Activity() {
                     status.text = "Receiver found: $found"
                     if (pendingShare != null) openFilePicker()
                 } else {
-                    status.text = "No receiver found. On the other device, tap Start receiving. Check same Wi-Fi."
+                    status.text = "No receiver found. Start receiving on the other device and check same Wi-Fi."
                 }
             }
         }
@@ -234,6 +252,7 @@ class MainActivity : Activity() {
                             }
                         }
                     } ?: throw IllegalStateException("Cannot open selected file")
+                    if (size >= 0L && sent != size) throw IllegalStateException("File changed or could not be read completely")
                     output.flush()
                     socket.shutdownOutput()
                     val input = DataInputStream(socket.getInputStream())
