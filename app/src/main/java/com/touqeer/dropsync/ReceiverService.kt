@@ -184,7 +184,6 @@ class ReceiverService : Service() {
             } ?: throw IllegalStateException("Could not open destination file")
             val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
             contentResolver.update(uri, done, null, null)
-            lastReceivedHash = lastReceivedHash
         } catch (e: Exception) {
             contentResolver.delete(uri, null, null)
             throw e
