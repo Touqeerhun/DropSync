@@ -19,6 +19,7 @@ import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.ServerSocket
+import java.net.Socket
 import kotlin.concurrent.thread
 
 class ReceiverService : Service() {
@@ -37,10 +38,18 @@ class ReceiverService : Service() {
             channel.description = "Keeps DropSync ready to receive files"
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
-        val notification = if (Build.VERSION.SDK_INT >= 26) {
-            Notification.Builder(this, channelId)
+        startForeground(1, buildNotification("Waiting for files over Wi-Fi"))
+        acquireLocks()
+        running = true
+        startDiscovery()
+        startTransferServer()
+    }
+
+    private fun buildNotification(message: String): Notification {
+        return if (Build.VERSION.SDK_INT >= 26) {
+            Notification.Builder(this, "dropsync_receiver")
                 .setContentTitle("DropSync is receiving")
-                .setContentText("Waiting for files over Wi-Fi")
+                .setContentText(message)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setOngoing(true)
                 .build()
@@ -48,16 +57,11 @@ class ReceiverService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
                 .setContentTitle("DropSync is receiving")
-                .setContentText("Waiting for files over Wi-Fi")
+                .setContentText(message)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setOngoing(true)
                 .build()
         }
-        startForeground(1, notification)
-        acquireLocks()
-        running = true
-        startDiscovery()
-        startTransferServer()
     }
 
     private fun acquireLocks() {
@@ -111,7 +115,8 @@ class ReceiverService : Service() {
         }
     }
 
-    private fun receiveFile(client: java.net.Socket) {
+    @Synchronized
+    private fun receiveFile(client: Socket) {
         client.use { socket ->
             try {
                 socket.soTimeout = 0
@@ -127,6 +132,7 @@ class ReceiverService : Service() {
                     receiveToMediaStore(input, name, size)
                 } else {
                     receiveToLegacyDownloads(input, name, size)
+                    null
                 }
                 val output = DataOutputStream(socket.getOutputStream())
                 output.writeBoolean(true)
@@ -140,6 +146,7 @@ class ReceiverService : Service() {
                     output.writeUTF(e.message ?: "Receive failed")
                     output.flush()
                 } catch (_: Exception) { }
+                updateNotification("Transfer failed: ${e.message ?: "unknown error"}")
             }
         }
     }
@@ -154,8 +161,9 @@ class ReceiverService : Service() {
         val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             ?: throw IllegalStateException("Could not create file in Downloads")
         try {
-            contentResolver.openOutputStream(uri, "w")?.use { output -> copyExactlyOrEof(input, output, size) }
-                ?: throw IllegalStateException("Could not open destination file")
+            contentResolver.openOutputStream(uri, "w")?.use { output ->
+                copyExactlyOrEof(input, output, size, name)
+            } ?: throw IllegalStateException("Could not open destination file")
             val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
             contentResolver.update(uri, done, null, null)
             return uri
@@ -165,17 +173,19 @@ class ReceiverService : Service() {
         }
     }
 
-    private fun receiveToLegacyDownloads(input: DataInputStream, name: String, size: Long): android.net.Uri? {
+    private fun receiveToLegacyDownloads(input: DataInputStream, name: String, size: Long) {
         val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val folder = File(dir, "DropSync").apply { if (!exists() && !mkdirs()) throw IllegalStateException("Cannot create Downloads/DropSync") }
+        val folder = File(dir, "DropSync").apply {
+            if (!exists() && !mkdirs()) throw IllegalStateException("Cannot create Downloads/DropSync")
+        }
         val file = File(folder, uniqueName(name))
-        file.outputStream().use { output -> copyExactlyOrEof(input, output, size) }
-        return null
+        file.outputStream().use { output -> copyExactlyOrEof(input, output, size, name) }
     }
 
-    private fun copyExactlyOrEof(input: DataInputStream, output: java.io.OutputStream, size: Long) {
+    private fun copyExactlyOrEof(input: DataInputStream, output: java.io.OutputStream, size: Long, name: String) {
         val buffer = ByteArray(256 * 1024)
         var total = 0L
+        var lastNotice = 0L
         while (size < 0L || total < size) {
             val wanted = if (size < 0L) buffer.size else minOf(buffer.size.toLong(), size - total).toInt()
             val count = input.read(buffer, 0, wanted)
@@ -185,13 +195,21 @@ class ReceiverService : Service() {
             }
             output.write(buffer, 0, count)
             total += count
+            if (total - lastNotice >= 4L * 1024L * 1024L) {
+                lastNotice = total
+                val message = if (size > 0L) {
+                    "Receiving $name: ${total / 1048576} / ${size / 1048576} MB"
+                } else {
+                    "Receiving $name: ${total / 1048576} MB"
+                }
+                updateNotification(message)
+            }
         }
         output.flush()
     }
 
     @Synchronized
     private fun uniqueName(original: String): String {
-        val dir = File(cacheDir, "name-check").apply { mkdirs() }
         var candidate = original
         var index = 1
         while (getNameExists(candidate)) {
@@ -217,19 +235,7 @@ class ReceiverService : Service() {
     }
 
     private fun updateNotification(message: String) {
-        val notification = if (Build.VERSION.SDK_INT >= 26) {
-            Notification.Builder(this, "dropsync_receiver")
-                .setContentTitle("DropSync is receiving")
-                .setContentText(message)
-                .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setOngoing(true).build()
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this).setContentTitle("DropSync is receiving")
-                .setContentText(message).setSmallIcon(android.R.drawable.stat_sys_download)
-                .setOngoing(true).build()
-        }
-        getSystemService(NotificationManager::class.java).notify(1, notification)
+        getSystemService(NotificationManager::class.java).notify(1, buildNotification(message))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
