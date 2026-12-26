@@ -3,6 +3,7 @@ package com.touqeer.dropsync
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.ContentValues
 import android.content.Context
@@ -14,9 +15,13 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.StatFs
 import android.provider.MediaStore
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -42,6 +47,7 @@ class ReceiverService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var cpuLock: PowerManager.WakeLock? = null
     @Volatile private var receiving = false
+    private lateinit var thermalMonitor: ThermalMonitor
 
     override fun onCreate() {
         super.onCreate()
@@ -53,18 +59,31 @@ class ReceiverService : Service() {
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
         startForeground(1, buildNotification("Waiting for files over Wi-Fi"))
+        thermalMonitor = ThermalMonitor(this) { status ->
+            if (status >= PowerManager.THERMAL_STATUS_SEVERE) {
+                updateNotification("Device is hot; transfer speed is being reduced")
+            }
+        }.also { it.start() }
         acquireLocks()
+        cleanExpiredTransfers()
         running = true
         startDiscovery()
         startTransferServer()
     }
 
     private fun buildNotification(message: String): Notification {
+        val openApp = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return if (Build.VERSION.SDK_INT >= 26) {
             Notification.Builder(this, "dropsync_receiver")
                 .setContentTitle("DropSync is receiving")
                 .setContentText(message)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentIntent(openApp)
                 .setOngoing(true)
                 .build()
         } else {
@@ -73,6 +92,7 @@ class ReceiverService : Service() {
                 .setContentTitle("DropSync is receiving")
                 .setContentText(message)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentIntent(openApp)
                 .setOngoing(true)
                 .build()
         }
@@ -149,131 +169,145 @@ class ReceiverService : Service() {
     private fun receiveFile(client: Socket) {
         client.use { socket ->
             try {
-                socket.soTimeout = 30_000
-                val input = DataInputStream(socket.getInputStream())
-                val protocol = input.readUTF()
-                if (protocol != "DROPSYNC2") throw IllegalArgumentException("Update DropSync on both devices")
-                val rawName = input.readUTF().substringAfterLast('/').substringAfterLast('\\')
-                val name = rawName.replace(Regex("[^A-Za-z0-9._ -]"), "_")
-                    .trim().trimEnd('.').take(180).ifBlank { "received_file" }
-                val size = input.readLong()
-                if (size < 0L) throw IllegalArgumentException("Sender could not determine file size")
-                val availableBytes = StatFs(Environment.getExternalStorageDirectory().path).availableBytes
-                if (size > availableBytes) throw IllegalStateException("Not enough free storage to receive this file")
-                val expectedHash = ByteArray(32)
-                input.readFully(expectedHash)
+                socket.soTimeout = 15_000
+                val channel = SecureChannel.server(socket, PairingPin.get(this), this)
                 socket.soTimeout = 120_000
-                val receivedHash = if (Build.VERSION.SDK_INT >= 29) {
-                    receiveToMediaStore(input, name, size, expectedHash)
-                } else {
-                    receiveToLegacyDownloads(input, name, size, expectedHash)
+                val request = DataInputStream(ByteArrayInputStream(channel.receive()))
+                when (request.readUTF()) {
+                    "FILE" -> receiveFile(channel, request)
+                    "CLIPBOARD" -> receiveClipboard(channel, request)
+                    else -> throw SecurityException("Unsupported secure request")
                 }
-                if (!MessageDigest.isEqual(expectedHash, receivedHash)) {
-                    throw IllegalStateException("SHA-256 verification failed; file rejected")
-                }
-                val output = DataOutputStream(socket.getOutputStream())
-                output.writeBoolean(true)
-                output.writeUTF("Saved to Downloads/DropSync")
-                output.flush()
-                updateNotification("Received: $name")
             } catch (e: Exception) {
-                try {
-                    val output = DataOutputStream(socket.getOutputStream())
-                    output.writeBoolean(false)
-                    output.writeUTF(e.message ?: "Receive failed")
-                    output.flush()
-                } catch (_: Exception) { }
                 updateNotification("Transfer failed: ${e.message ?: "unknown error"}")
             }
         }
     }
 
-    private fun receiveToMediaStore(
-        input: DataInputStream,
-        name: String,
-        size: Long,
-        expectedHash: ByteArray
-    ): ByteArray {
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, uniqueName(name))
-            put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
-            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DropSync")
-            put(MediaStore.Downloads.IS_PENDING, 1)
+    private fun receiveFile(channel: SecureChannel, request: DataInputStream) {
+        val name = request.readUTF().substringAfterLast('/').substringAfterLast('\\')
+            .replace(Regex("[^A-Za-z0-9._ -]"), "_").trim().trimEnd('.').take(180).ifBlank { "received_file" }
+        val size = request.readLong()
+        val expectedHash = ByteArray(32).also(request::readFully)
+        if (size < 0L) throw IllegalArgumentException("Invalid file size")
+        val availableBytes = StatFs(Environment.getExternalStorageDirectory().path).availableBytes
+        if (size > availableBytes) {
+            channel.send(response(false, 0L, "Not enough free storage to receive this file"))
+            return
         }
-        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            ?: throw IllegalStateException("Could not create file in Downloads")
-        try {
-            val actualHash = contentResolver.openOutputStream(uri, "w")?.use { output ->
-                copyExactlyOrEof(input, output, size, name)
-            } ?: throw IllegalStateException("Could not open destination file")
-            if (!MessageDigest.isEqual(expectedHash, actualHash)) {
-                throw IllegalStateException("SHA-256 verification failed; file rejected")
-            }
-            val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
-            if (contentResolver.update(uri, done, null, null) != 1) {
-                throw IllegalStateException("Could not publish verified file")
-            }
-            return actualHash
-        } catch (e: Exception) {
-            contentResolver.delete(uri, null, null)
-            throw e
+        val id = expectedHash.joinToString("") { "%02x".format(it) }
+        val directory = File(filesDir, "incoming").apply {
+            if (!exists() && !mkdirs()) throw IllegalStateException("Cannot create transfer recovery directory")
         }
-    }
-
-    private fun receiveToLegacyDownloads(
-        input: DataInputStream,
-        name: String,
-        size: Long,
-        expectedHash: ByteArray
-    ): ByteArray {
-        val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val folder = File(dir, "DropSync").apply {
-            if (!exists() && !mkdirs()) throw IllegalStateException("Cannot create Downloads/DropSync")
-        }
-        val finalFile = File(folder, uniqueName(name))
-        val temporaryFile = File(folder, ".${finalFile.name}.dropsync-part")
-        try {
-            val actualHash = temporaryFile.outputStream().use { output ->
-                copyExactlyOrEof(input, output, size, name)
-            }
-            if (!MessageDigest.isEqual(expectedHash, actualHash)) {
-                throw IllegalStateException("SHA-256 verification failed; file rejected")
-            }
-            if (!temporaryFile.renameTo(finalFile)) {
-                throw IllegalStateException("Could not finalize received file")
-            }
-            return actualHash
-        } catch (e: Exception) {
-            temporaryFile.delete()
-            throw e
-        }
-    }
-
-    private fun copyExactlyOrEof(
-        input: DataInputStream,
-        output: java.io.OutputStream,
-        size: Long,
-        name: String
-    ): ByteArray {
-        val buffer = ByteArray(256 * 1024)
-        var total = 0L
-        var lastNotice = 0L
+        val part = File(directory, "$id.part")
+        if (part.exists() && part.length() > size) part.delete()
+        var offset = if (part.exists()) part.length() else 0L
+        channel.send(response(true, offset, "Ready"))
         val digest = MessageDigest.getInstance("SHA-256")
-        while (total < size) {
-            val wanted = minOf(buffer.size.toLong(), size - total).toInt()
-            val count = input.read(buffer, 0, wanted)
-            if (count < 0) throw IllegalStateException("Connection ended before file completed")
-            output.write(buffer, 0, count)
-            digest.update(buffer, 0, count)
-            total += count
-            if (total - lastNotice >= 4L * 1024L * 1024L) {
-                lastNotice = total
-                updateNotification("Receiving $name: ${total / 1048576} / ${size / 1048576} MB")
+        if (offset > 0L) FileInputStream(part).use { input ->
+            val buffer = ByteArray(256 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
             }
         }
-        output.flush()
-        return digest.digest()
+        FileOutputStream(part, true).use { output ->
+            while (offset < size) {
+                ThermalMonitor.throttle(this)
+                val frame = DataInputStream(ByteArrayInputStream(channel.receive()))
+                val frameOffset = frame.readLong()
+                val count = frame.readInt()
+                if (frameOffset != offset || count !in 1..(256 * 1024) || count > size - offset) {
+                    throw SecurityException("Invalid or out-of-order transfer chunk")
+                }
+                val chunk = ByteArray(count).also(frame::readFully)
+                if (frame.available() != 0) throw SecurityException("Malformed transfer chunk")
+                output.write(chunk)
+                digest.update(chunk)
+                offset += count
+                output.fd.sync()
+                channel.send(response(true, offset, ""))
+                if (offset % (4L * 1024 * 1024) < count) {
+                    updateNotification("Receiving $name: ${offset / 1048576} / ${size / 1048576} MB")
+                }
+            }
+        }
+        if (!MessageDigest.isEqual(expectedHash, digest.digest())) {
+            part.delete()
+            channel.send(response(false, 0L, "SHA-256 verification failed; received data discarded"))
+            return
+        }
+        publishVerifiedFile(part, name)
+        part.delete()
+        channel.send(response(true, size, "Saved to Downloads/DropSync"))
+        updateNotification("Received: $name")
     }
+
+    private fun cleanExpiredTransfers() {
+        val directory = File(filesDir, "incoming")
+        val expiry = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L
+        directory.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".part") && it.lastModified() < expiry }
+            ?.forEach { it.delete() }
+    }
+
+    private fun receiveClipboard(channel: SecureChannel, request: DataInputStream) {
+        val length = request.readInt()
+        if (length !in 1..32_768) throw IllegalArgumentException("Clipboard text must be 1–32 KiB")
+        val text = ByteArray(length).also(request::readFully).toString(Charsets.UTF_8)
+        if (request.available() != 0) throw SecurityException("Malformed clipboard request")
+        ClipboardInbox.pendingText = text
+        sendBroadcast(Intent(ClipboardInbox.ACTION).setPackage(packageName))
+        channel.send(response(true, length.toLong(), "Awaiting receiver approval in the app"))
+        updateNotification("Clipboard text waiting for approval")
+    }
+
+    private fun publishVerifiedFile(source: File, name: String) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, uniqueName(name))
+                put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DropSync")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Could not create file in Downloads")
+            try {
+                FileInputStream(source).use { input ->
+                    contentResolver.openOutputStream(uri, "w")?.use { output -> input.copyTo(output, 256 * 1024) }
+                        ?: throw IllegalStateException("Could not open destination file")
+                }
+                val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                if (contentResolver.update(uri, done, null, null) != 1) throw IllegalStateException("Could not publish verified file")
+            } catch (e: Exception) {
+                contentResolver.delete(uri, null, null)
+                throw e
+            }
+        } else {
+            val folder = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropSync")
+            if (!folder.exists() && !folder.mkdirs()) throw IllegalStateException("Cannot create Downloads/DropSync")
+            val finalFile = File(folder, uniqueName(name))
+            val temporaryFile = File(folder, ".${finalFile.name}.dropsync-part")
+            try {
+                FileInputStream(source).use { input -> temporaryFile.outputStream().use { input.copyTo(it, 256 * 1024) } }
+                if (!temporaryFile.renameTo(finalFile)) throw IllegalStateException("Could not finalize received file")
+            } catch (e: Exception) {
+                temporaryFile.delete()
+                throw e
+            }
+        }
+    }
+
+    private fun response(ok: Boolean, offset: Long, message: String): ByteArray =
+        ByteArrayOutputStream().use { bytes ->
+            DataOutputStream(bytes).use { output ->
+                output.writeBoolean(ok)
+                output.writeLong(offset)
+                output.writeUTF(message)
+            }
+            bytes.toByteArray()
+        }
 
     @Synchronized
     private fun uniqueName(original: String): String {
@@ -310,6 +344,7 @@ class ReceiverService : Service() {
     override fun onDestroy() {
         isActive = false
         running = false
+        if (::thermalMonitor.isInitialized) thermalMonitor.close()
         try { discoverySocket?.close() } catch (_: Exception) { }
         try { transferServer?.close() } catch (_: Exception) { }
         try { activeClient?.close() } catch (_: Exception) { }
