@@ -30,6 +30,7 @@ class ReceiverService : Service() {
     @Volatile private var running = false
     private var discoverySocket: DatagramSocket? = null
     private var transferServer: ServerSocket? = null
+    @Volatile private var activeClient: Socket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var cpuLock: PowerManager.WakeLock? = null
@@ -113,7 +114,10 @@ class ReceiverService : Service() {
                     transferServer = server
                     while (running) {
                         val client = server.accept()
-                        thread(name = "DropSync-file-receive") { receiveFile(client) }
+                        activeClient = client
+                        thread(name = "DropSync-file-receive") {
+                            try { receiveFile(client) } finally { if (activeClient === client) activeClient = null }
+                        }
                     }
                 }
             } catch (_: Exception) { }
@@ -250,6 +254,7 @@ class ReceiverService : Service() {
         running = false
         try { discoverySocket?.close() } catch (_: Exception) { }
         try { transferServer?.close() } catch (_: Exception) { }
+        try { activeClient?.close() } catch (_: Exception) { }
         try { if (multicastLock?.isHeld == true) multicastLock?.release() } catch (_: Exception) { }
         try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Exception) { }
         try { if (cpuLock?.isHeld == true) cpuLock?.release() } catch (_: Exception) { }
