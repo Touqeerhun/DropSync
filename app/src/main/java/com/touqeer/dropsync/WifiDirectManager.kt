@@ -50,9 +50,12 @@ internal class WifiDirectManager(
 
     fun discover() {
         start()
-        manager.discoverPeers(channel) { reason ->
-            if (reason != WifiP2pManager.BUSY) onError("Wi-Fi Direct discovery failed (code $reason)")
-        }
+        manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() = Unit
+            override fun onFailure(reason: Int) {
+                if (reason != WifiP2pManager.BUSY) onError("Wi-Fi Direct discovery failed (code $reason)")
+            }
+        })
     }
 
     fun connect(device: WifiP2pDevice) {
@@ -61,9 +64,12 @@ internal class WifiDirectManager(
             deviceAddress = device.deviceAddress
             groupOwnerIntent = 0
         }
-        manager.connect(channel, config) { reason ->
-            if (reason != WifiP2pManager.BUSY) onError("Wi-Fi Direct connection failed (code $reason)")
-        }
+        manager.connect(channel, config, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() = Unit
+            override fun onFailure(reason: Int) {
+                if (reason != WifiP2pManager.BUSY) onError("Wi-Fi Direct connection failed (code $reason)")
+            }
+        })
     }
 
     fun close() {
