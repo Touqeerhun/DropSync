@@ -23,6 +23,10 @@ import java.net.Socket
 import kotlin.concurrent.thread
 
 class ReceiverService : Service() {
+    companion object {
+        @Volatile var isActive: Boolean = false
+            private set
+    }
     @Volatile private var running = false
     private var discoverySocket: DatagramSocket? = null
     private var transferServer: ServerSocket? = null
@@ -32,6 +36,7 @@ class ReceiverService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isActive = true
         val channelId = "dropsync_receiver"
         if (Build.VERSION.SDK_INT >= 26) {
             val channel = NotificationChannel(channelId, "DropSync receiver", NotificationManager.IMPORTANCE_LOW)
@@ -238,9 +243,10 @@ class ReceiverService : Service() {
         getSystemService(NotificationManager::class.java).notify(1, buildNotification(message))
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_NOT_STICKY
 
     override fun onDestroy() {
+        isActive = false
         running = false
         try { discoverySocket?.close() } catch (_: Exception) { }
         try { transferServer?.close() } catch (_: Exception) { }
