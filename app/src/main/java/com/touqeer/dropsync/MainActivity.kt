@@ -270,7 +270,7 @@ class MainActivity : Activity() {
 
     private fun toggleReceiver() {
         if (ReceiverService.isActive) {
-            stopService(Intent(this, ReceiverService::class.java))
+            ReceiverService.stop(this)
             deviceIp = null
             if (::status.isInitialized) status.text = "Receiving is OFF. Background receiver stopped."
             toast("Receiving stopped")
