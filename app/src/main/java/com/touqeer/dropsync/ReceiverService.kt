@@ -26,6 +26,11 @@ class ReceiverService : Service() {
     companion object {
         @Volatile var isActive: Boolean = false
             private set
+
+        fun stop(context: android.content.Context) {
+            isActive = false
+            context.stopService(Intent(context, ReceiverService::class.java))
+        }
     }
     @Volatile private var running = false
     private var discoverySocket: DatagramSocket? = null
