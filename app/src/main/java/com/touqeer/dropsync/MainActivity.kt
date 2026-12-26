@@ -108,22 +108,25 @@ class MainActivity : Activity() {
         receiverButton = Button(this).apply {
             text = "◉   Turn on receiving"
             isAllCaps = false; textSize = 15f; setTextColor(0xFF071426.toInt())
-            background = rounded(0xFF55E6D0.toInt(), 17)
+            background = rippleBackground(0xFF55E6D0.toInt(), 0x6655FFFF, 17)
+            elevation = dp(3).toFloat()
             setPadding(dp(12), dp(7), dp(12), dp(7))
-            setOnClickListener { startReceiverWithPermissionCheck() }
+            setOnClickListener { toggleReceiver() }
         }
         root.addView(receiverButton, LinearLayout.LayoutParams(-1, dp(58)))
         val find = Button(this).apply {
             text = "⌕   Find my other device"
             isAllCaps = false; textSize = 15f; setTextColor(0xFFEAF5FF.toInt())
-            background = rounded(0xFF18334C.toInt(), 17, 0xFF2A4B64.toInt())
+            background = rippleBackground(0xFF18334C.toInt(), 0x6680DFFF, 17, 0xFF2A4B64.toInt())
+            elevation = dp(2).toFloat()
             setOnClickListener { discover() }
         }
         root.addView(find, LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(10) })
         val choose = Button(this).apply {
             text = "↑   Choose a file to send"
             isAllCaps = false; textSize = 15f; setTextColor(0xFFEAF5FF.toInt())
-            background = rounded(0xFF18334C.toInt(), 17, 0xFF2A4B64.toInt())
+            background = rippleBackground(0xFF18334C.toInt(), 0x6680DFFF, 17, 0xFF2A4B64.toInt())
+            elevation = dp(2).toFloat()
             setOnClickListener {
                 if (deviceIp == null) toast("Find the receiving device first")
                 else openFilePicker()
@@ -150,6 +153,43 @@ class MainActivity : Activity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun rippleBackground(base: Int, ripple: Int, radius: Int, stroke: Int? = null): android.graphics.drawable.Drawable {
+        val content = rounded(base, radius, stroke)
+        val mask = rounded(0xFFFFFFFF.toInt(), radius)
+        return android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(ripple), content, mask
+        )
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshReceiverButton()
+    }
+
+    private fun refreshReceiverButton() {
+        if (!::receiverButton.isInitialized) return
+        val active = ReceiverService.isActive
+        receiverButton.text = if (active) "■   Turn receiving OFF" else "◉   Turn on receiving"
+        receiverButton.setTextColor(if (active) 0xFFFFFFFF.toInt() else 0xFF071426.toInt())
+        receiverButton.background = if (active) {
+            rippleBackground(0xFFB64252.toInt(), 0x66FFFFFF, 17)
+        } else {
+            rippleBackground(0xFF55E6D0.toInt(), 0x6655FFFF, 17)
+        }
+    }
+
+    private fun toggleReceiver() {
+        if (ReceiverService.isActive) {
+            stopService(Intent(this, ReceiverService::class.java))
+            deviceIp = null
+            status.text = "Receiving is OFF. Background receiver stopped."
+            toast("Receiving stopped")
+        } else {
+            startReceiverWithPermissionCheck()
+        }
+        refreshReceiverButton()
+    }
 
     private fun rounded(color: Int, radius: Int, stroke: Int? = null): android.graphics.drawable.GradientDrawable =
         android.graphics.drawable.GradientDrawable().apply {
@@ -195,8 +235,8 @@ class MainActivity : Activity() {
         try {
             val serviceIntent = Intent(this, ReceiverService::class.java)
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(serviceIntent) else startService(serviceIntent)
-            receiverButton.text = "Receiving is ON"
             status.text = "This device is ready to receive. Keep Wi-Fi on."
+            refreshReceiverButton()
         } catch (e: Exception) {
             status.text = "Could not start receiver: ${e.message}"
         }
