@@ -238,9 +238,9 @@ class ReceiverService : Service() {
         running = false
         try { discoverySocket?.close() } catch (_: Exception) { }
         try { transferServer?.close() } catch (_: Exception) { }
-        listOf(multicastLock, wifiLock, cpuLock).forEach { lock ->
-            try { if (lock?.isHeld == true) lock.release() } catch (_: Exception) { }
-        }
+        try { if (multicastLock?.isHeld == true) multicastLock?.release() } catch (_: Exception) { }
+        try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Exception) { }
+        try { if (cpuLock?.isHeld == true) cpuLock?.release() } catch (_: Exception) { }
         super.onDestroy()
     }
 
