@@ -45,66 +45,124 @@ class MainActivity : Activity() {
     }
 
     private fun buildScreen() {
-        val page = LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(28, 34, 28, 28)
-            setBackgroundColor(0xFFF5F6FA.toInt())
+            setPadding(dp(22), dp(24), dp(22), dp(30))
+            background = rounded(0xFF071426.toInt(), 0)
         }
-        val title = TextView(this).apply {
-            text = "DropSync"
-            textSize = 30f
-            setTextColor(0xFF172033.toInt())
-            gravity = Gravity.CENTER_VERTICAL
+        val scroll = ScrollView(this).apply { isFillViewport = true; setBackgroundColor(0xFF071426.toInt()) }
+        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val mark = TextView(this).apply {
+            text = "⇄"; textSize = 27f; gravity = Gravity.CENTER
+            setTextColor(0xFF071426.toInt()); background = rounded(0xFF55E6D0.toInt(), 18)
         }
-        val subtitle = TextView(this).apply {
-            text = "Fast, direct file sharing over your Wi-Fi"
-            textSize = 14f
-            setTextColor(0xFF64748B.toInt())
-            setPadding(0, 4, 0, 22)
+        top.addView(mark, LinearLayout.LayoutParams(dp(52), dp(52)))
+        val brand = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0) }
+        brand.addView(label("DropSync", 24f, 0xFFF4FAFF.toInt(), true))
+        brand.addView(label("PRIVATE • DIRECT • WIRELESS", 10f, 0xFF8DA7BD.toInt(), true))
+        top.addView(brand, LinearLayout.LayoutParams(0, -2, 1f))
+        val version = TextView(this).apply {
+            text = "BETA"; textSize = 10f; setTextColor(0xFF071426.toInt())
+            setPadding(dp(11), dp(7), dp(11), dp(7)); background = rounded(0xFF55E6D0.toInt(), 20)
         }
-        val panel = LinearLayout(this).apply {
+        top.addView(version)
+        root.addView(top)
+
+        val hero = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(20, 20, 20, 20)
-            setBackgroundColor(0xFFFFFFFF.toInt())
+            setPadding(dp(21), dp(22), dp(21), dp(22))
+            background = android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                intArrayOf(0xFF123B57.toInt(), 0xFF0D2942.toInt(), 0xFF123B3E.toInt())
+            ).apply { cornerRadius = dp(25).toFloat(); setStroke(dp(1), 0xFF286078.toInt()) }
         }
-        status = TextView(this).apply {
-            text = "Ready. Connect both devices to the same Wi-Fi network."
-            textSize = 16f
-            setTextColor(0xFF172033.toInt())
+        hero.addView(label("YOUR FILES. YOUR DEVICES.", 11f, 0xFF72E8D8.toInt(), true))
+        val headline = label("Move it.\nKeep it yours.", 32f, 0xFFF4FAFF.toInt(), true)
+        headline.setPadding(0, dp(10), 0, dp(8))
+        hero.addView(headline)
+        hero.addView(label("Send files directly over your local Wi-Fi. No cloud, no upload queue.", 14f, 0xFFB4C9D9.toInt(), false))
+        root.addView(hero, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(24) })
+
+        val section = label("YOUR CONNECTION", 11f, 0xFF8DA7BD.toInt(), true)
+        section.setPadding(dp(2), dp(25), 0, dp(10))
+        root.addView(section)
+        val statusCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(17), dp(16), dp(17), dp(16))
+            background = rounded(0xFF10243A.toInt(), 20, 0xFF1C3850.toInt())
         }
-        progress = TextView(this).apply {
-            text = "No transfer in progress"
-            textSize = 13f
-            setTextColor(0xFF64748B.toInt())
-            setPadding(0, 10, 0, 8)
-        }
+        val statusHead = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val dot = TextView(this).apply { text = "●"; textSize = 12f; setTextColor(0xFF55E6D0.toInt()) }
+        statusHead.addView(dot)
+        val statusTitle = label("  Ready to connect", 15f, 0xFFF4FAFF.toInt(), true)
+        statusHead.addView(statusTitle)
+        statusCard.addView(statusHead)
+        status = label("Connect both devices to the same Wi-Fi network.", 13f, 0xFFA8BDCE.toInt(), false)
+        status.setPadding(0, dp(9), 0, 0)
+        statusCard.addView(status)
+        root.addView(statusCard)
+
+        val actionsTitle = label("QUICK ACTIONS", 11f, 0xFF8DA7BD.toInt(), true)
+        actionsTitle.setPadding(dp(2), dp(25), 0, dp(10))
+        root.addView(actionsTitle)
+
         receiverButton = Button(this).apply {
-            text = "Start receiving on this device"
+            text = "◉   Turn on receiving"
+            isAllCaps = false; textSize = 15f; setTextColor(0xFF071426.toInt())
+            background = rounded(0xFF55E6D0.toInt(), 17)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
             setOnClickListener { startReceiverWithPermissionCheck() }
         }
+        root.addView(receiverButton, LinearLayout.LayoutParams(-1, dp(58)))
         val find = Button(this).apply {
-            text = "Find receiving device"
+            text = "⌕   Find my other device"
+            isAllCaps = false; textSize = 15f; setTextColor(0xFFEAF5FF.toInt())
+            background = rounded(0xFF18334C.toInt(), 17, 0xFF2A4B64.toInt())
             setOnClickListener { discover() }
         }
+        root.addView(find, LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(10) })
         val choose = Button(this).apply {
-            text = "Choose file and send"
+            text = "↑   Choose a file to send"
+            isAllCaps = false; textSize = 15f; setTextColor(0xFFEAF5FF.toInt())
+            background = rounded(0xFF18334C.toInt(), 17, 0xFF2A4B64.toInt())
             setOnClickListener {
                 if (deviceIp == null) toast("Find the receiving device first")
                 else openFilePicker()
             }
         }
-        panel.addView(status)
-        panel.addView(progress)
-        panel.addView(receiverButton)
-        panel.addView(find)
-        panel.addView(choose)
-        page.addView(title)
-        page.addView(subtitle)
-        page.addView(panel)
-        val scroll = ScrollView(this)
-        scroll.addView(page)
+        root.addView(choose, LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(10) })
+
+        val transferTitle = label("TRANSFER ACTIVITY", 11f, 0xFF8DA7BD.toInt(), true)
+        transferTitle.setPadding(dp(2), dp(25), 0, dp(10))
+        root.addView(transferTitle)
+        val transferCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(17), dp(16), dp(17), dp(16))
+            background = rounded(0xFF10243A.toInt(), 20, 0xFF1C3850.toInt())
+        }
+        progress = label("No transfers yet — your next file is one tap away.", 13f, 0xFFA8BDCE.toInt(), false)
+        transferCard.addView(progress)
+        root.addView(transferCard)
+
+        val foot = label("TIP  •  Keep DropSync open on the receiving device. Screen-off reception depends on device battery settings.", 11f, 0xFF7892A8.toInt(), false)
+        foot.setPadding(dp(3), dp(20), dp(3), 0)
+        root.addView(foot)
+        scroll.addView(root)
         setContentView(scroll)
     }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun rounded(color: Int, radius: Int, stroke: Int? = null): android.graphics.drawable.GradientDrawable =
+        android.graphics.drawable.GradientDrawable().apply {
+            setColor(color); cornerRadius = dp(radius).toFloat()
+            if (stroke != null) setStroke(dp(1), stroke)
+        }
+
+    private fun label(value: String, size: Float, color: Int, bold: Boolean): TextView =
+        TextView(this).apply {
+            text = value; textSize = size; setTextColor(color)
+            if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+            includeFontPadding = true
+        }
 
     private fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= 33 &&
